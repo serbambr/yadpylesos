@@ -27,8 +27,8 @@ build_assets/
 cache/
 
 # Источник ссылок
-source_links.txt
-!source_links.txt.example
+config/direct_links.txt
+config/source_links.txt
 
 yadpylesos
 
@@ -40,3 +40,4 @@ vpn/
 documentation/commands.md
 documention/TECHNIQUES.md
 
+git.sh
