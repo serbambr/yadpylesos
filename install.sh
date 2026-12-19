@@ -30,14 +30,14 @@ echo -e "${GREEN}Docker найден и доступен.${NC}"
 
 # 2. Создание структуры папок
 echo -e "${YELLOW}[2/7]${NC} Создание структуры папок..."
-mkdir -p "$BASE_DIR/auth" "$BASE_DIR/db" "$BASE_DIR/report" "$BASE_DIR/vpn" "$BASE_DIR/config" "$BASE_DIR/history" "$BASE_DIR/backup"
+mkdir -p "$BASE_DIR/auth" "$BASE_DIR/db" "$BASE_DIR/report" "$BASE_DIR/vpn" "$BASE_DIR/config" "$BASE_DIR/history" "$BASE_DIR/backup" "$BASE_DIR/cache/yt-dlp"
 chmod 700 "$BASE_DIR/auth"
-echo -e "${GREEN}Папки (auth, backups, db, report, test, vpn) созданы.${NC}"
+echo -e "${GREEN}Папки (auth, cache/yt-dlp, config, db, history, backup, report, vpn) созданы.${NC}"
 
 # 3. Создание файла конфигурации config.yaml
 echo -e "${YELLOW}[3/7]${NC} Проверка config.yaml..."
-if [ ! -f "$BASE_DIR/config.yaml" ]; then
-    cat << 'CFG' > "$BASE_DIR/config.yaml"
+if [ ! -f "$BASE_DIR/config/config.yaml" ]; then
+    cat << 'CFG' > "$BASE_DIR/config/config.yaml"
 paths:
   db_dir: "/db"
   report_dir: "/report"
@@ -45,9 +45,9 @@ paths:
   auth_dir: "/auth"
   vpn_dir: "/vpn"
 CFG
-    echo -e "${GREEN}Файл config.yaml создан.${NC}"
+    echo -e "${GREEN}Файл config/config.yaml создан.${NC}"
 else
-    echo -e "${GREEN}Файл config.yaml уже существует.${NC}"
+    echo -e "${GREEN}Файл config/config.yaml уже существует.${NC}"
 fi
 
 # 4. Создание файла .env (SSOT)
@@ -57,12 +57,13 @@ if [ ! -f "$BASE_DIR/.env" ]; then
 TZ=Europe/Moscow
 MAX_RUNTIME=21600
 LOG_MAX_SIZE=10m
-LOG_MAX_FILES=3
+LOG_MAX_FILES=5
 MAX_RETRIES=5
 CHUNK_SIZE_MB=10
 QUEUE_LIMIT=10000
 MULTITHREAD_SIZE_MB=100
 DOCKER_IMG=yadpylesos-slim
+DNS_SERVERS="8.8.8.8 1.1.1.1"
 ENV
     echo -e "${GREEN}Файл .env создан.${NC}"
 else
@@ -71,11 +72,11 @@ fi
 
 # 5. Создание шаблона source_links.txt
 echo -e "${YELLOW}[5/7]${NC} Проверка файла ссылок..."
-if [ ! -f "$BASE_DIR/source_links.txt" ]; then
-    echo "# Имя | Ссылка | Папка | Файлов | Опции" > "$BASE_DIR/source_links.txt"
-    echo -e "${GREEN}Файл source_links.txt создан.${NC}"
+if [ ! -f "$BASE_DIR/config/source_links.txt" ]; then
+    echo "# Имя | Ссылка | Папка | Файлов | Опции" > "$BASE_DIR/config/source_links.txt"
+    echo -e "${GREEN}Файл config/source_links.txt создан.${NC}"
 else
-    echo -e "${GREEN}Файл source_links.txt уже существует.${NC}"
+    echo -e "${GREEN}Файл config/source_links.txt уже существует.${NC}"
 fi
 
 # 6. Сборка Docker-образа

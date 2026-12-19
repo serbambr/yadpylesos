@@ -14,7 +14,11 @@ from yadpylesos import CONFIG, Colors, logger
 
 
 class VpnManager:
-    """BL-VPN: Автономный модуль управления VPN (Xray-core)"""
+    """BL-VPN: Автономный модуль управления VPN (Xray-core).
+    Ядро VpnService: единственный владелец процесса Xray, pool-scan, watchdog."""
+    ROTATE_AFTER_DEFAULT = 5
+    SCAN_TIMEOUT_DEFAULT = 20
+
     def __init__(self, app, vpn_dir, report_dir, stop_event):
         self.app = app
         self.vpn_dir = vpn_dir
@@ -23,23 +27,69 @@ class VpnManager:
         self.runtime_file = os.path.join(vpn_dir, 'config_runtime.json')
         self.log_file = os.path.join(report_dir, 'xray.log')
         self.audit_file = os.path.join(report_dir, 'vpn_audit.log')
-        self.process = None
-        self.available = False
-        self.proxies = None
         try:
             self.proxy_port = int(str(os.environ.get('PROXY_PORT', '10808')).strip())
         except ValueError:
             raise SystemExit("[КРИТИЧНО] PROXY_PORT не является числом. Проверьте .env.")
-        self.http_proxy_port = self.proxy_port + 1 # 10809
+        self.http_proxy_port = self.proxy_port + 1  # 10809
         self.http_proxy_url = f"http://127.0.0.1:{self.http_proxy_port}"
 
-        # Новые переменные для Failover
+        # --- Ядро VpnService: единственный владелец процесса Xray ---
         self.all_proxies = []
         self.current_proxy_idx = 0
         self.critical_failure = False
+        # mypy: тип поля — словарь прокси или None (присвоения dict в start/failover)
+        self.proxies = None  # type: dict | None
+        self._process = None
+        self._state = 'down'              # down | starting | up | exhausted
+        self._reason = None               # причина, удерживающая туннель (force/reactive - sticky)
+        self._watchdog_thread = None
+        self._watchdog_stop = threading.Event()
+        self._hold_reason = None
+        # А-18/SSOT: пороги читаются из env ОДИН раз при создании (дефолты из констант)
+        self.rotate_after = self._env_int('VPN_ROTATE_AFTER', self.ROTATE_AFTER_DEFAULT)
+        self.scan_timeout = self._env_int('VPN_SCAN_TIMEOUT', self.SCAN_TIMEOUT_DEFAULT)
+
+    @staticmethod
+    def _env_int(name, default):
+        """Единая точка env-валидации порогов (SSOT; мусор в .env -> человекочитаемо)"""
+        raw = os.environ.get(name, str(default))
+        try:
+            return int(raw)
+        except ValueError:
+            raise SystemExit(f"[КРИТИЧНО] {name}='{raw}' не является числом. Проверьте .env.")
+
+    @property
+    def process(self):
+        """Процесс Xray или None (совместимость: чтение/запись/удаление;
+        пишет _test_single_server, читают провайдеры)"""
+        return self._process
+
+    @process.setter
+    def process(self, value):
+        self._process = value
+
+    @process.deleter
+    def process(self):
+        self._process = None
+
+    # proxies: обычный атрибут (пишут ядро и Яндекс-провайдер; читает apivideo)
+
+    def _audit(self, event, server, reason):
+        """Единая точка аудита: vpn_audit.log с причиной события"""
+        try:
+            with open(self.audit_file, 'a', encoding='utf-8') as f:
+                timestamp = datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S')
+                f.write(f"[{timestamp}] Событие: {event} | Сервер: {server} | Причина: {reason}\n")
+        except OSError:
+            pass
+
+    def _active_name(self):
+        return getattr(self, 'active_server_name', 'Н/Д')
 
     def _parse_uri(self, line):
-        """Парсинг vless://, trojan:// в формат Xray JSON"""
+        """Парсинг vless://, trojan:// в формат Xray JSON.
+        А-7: содержимое URI в логи не утекает (маска <uri>)"""
         try:
             parsed = urllib.parse.urlparse(line)
             name = urllib.parse.unquote(parsed.fragment) if parsed.fragment else f"{parsed.hostname}:{parsed.port}"
@@ -54,7 +104,7 @@ class VpnManager:
                 user = {'id': parsed.username, 'encryption': 'none'}
                 if params.get('flow'): user['flow'] = params.get('flow')
 
-                stream = {'network': params.get('type', 'tcp')}
+                stream: dict = {'network': params.get('type', 'tcp')}
                 security = params.get('security', 'none')
 
                 if security == 'reality':
@@ -76,7 +126,7 @@ class VpnManager:
                     'settings': {'vnext': [{'address': parsed.hostname, 'port': parsed.port, 'users': [user]}]},
                     'streamSettings': stream
                 }
-            elif proto == 'trojan':
+            if proto == 'trojan':
                 stream = {'network': params.get('type', 'tcp'), 'security': 'tls', 'tlsSettings': {'serverName': params.get('sni', parsed.hostname)}}
                 return {
                     'tag': name,
@@ -84,8 +134,9 @@ class VpnManager:
                     'settings': {'servers': [{'address': parsed.hostname, 'port': parsed.port, 'password': parsed.username}]},
                     'streamSettings': stream
                 }
-        except (ValueError, TypeError, AttributeError, KeyError) as e:  # Fix BLE001
-            logger.warning(f"[ВНИМАНИЕ] VPN парсер URI: Ошибка чтения '{line[:50]}': {e}")
+        except (ValueError, TypeError, AttributeError, KeyError) as e:  # noqa: BLE001
+            # А-7: без фрагмента URI (uuid/пароль в первых 50 символах)
+            logger.warning(f"[ВНИМАНИЕ] VPN парсер URI: Ошибка чтения <uri>: {e}")
         return None
 
     def _parse_xray_json(self, content):
@@ -107,12 +158,12 @@ class VpnManager:
                     base_name = data.get('remarks', '') or f"{proto}_{addr}:{port}"
                     ob['tag'] = base_name
                     return ob
-        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:  # Fix BLE001
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:  # noqa: BLE001
             logger.warning(f"[ВНИМАНИЕ] VPN парсер JSON: Ошибка чтения: {e}")
         return None
 
     def _load_proxies_from_files(self):
-        proxies = []
+        proxies: list = []
         for filepath in glob.glob(os.path.join(self.vpn_dir, 'link*.txt')):
             self._load_proxies_from_file(filepath, proxies)
 
@@ -149,7 +200,7 @@ class VpnManager:
             p['tag'] = new_tag
 
     def _generate_config(self, proxy=None):
-        """Генерация config_runtime.json: сервер из ротации по индексу либо явно переданный (тест сервера)"""
+        """Генерация config_runtime.json: сервер из ротации по индексу либо явно переданный"""
         if not self.all_proxies:
             self.all_proxies = self._load_proxies_from_files()
 
@@ -175,22 +226,6 @@ class VpnManager:
             "routing": routing
         }
 
-    def generate_config(self):
-        config_data = self._generate_config()
-        if not config_data:
-            self.available = False
-            return False
-        try:
-            with open(self.runtime_file, 'w', encoding='utf-8') as f:
-                json.dump(config_data, f, indent=2)
-            self.available = True
-            logger.info(f"[INFO] VPN конфиг: Сгенерирован для сервера {self.current_proxy_idx + 1}/{len(self.all_proxies)}.")
-            return True
-        except (OSError, TypeError) as e:
-            logger.error(f"[ОШИБКА] Не удалось сгенерировать JSON: {e}")
-            self.available = False
-            return False
-
     def _wait_for_port(self, port, timeout=15):
         start_time = time.time()
         while time.time() - start_time < timeout:
@@ -200,123 +235,209 @@ class VpnManager:
             time.sleep(1)
         return False
 
-    def switch_to_next_server(self):
-        """Переключение на следующий доступный сервер"""
-        self.current_proxy_idx += 1
-        if self.current_proxy_idx >= len(self.all_proxies):
-            self.critical_failure = True
-            logger.error("[КРИТИЧНО] Все доступные VPN серверы исчерпаны.")
-            return False
+    # --- Публичное ядро VpnService ---
 
-        logger.warning(f"[ВНИМАНИЕ] Переключение на сервер {self.current_proxy_idx + 1}/{len(self.all_proxies)}...")
-        self.stop()
-        return self.start()
-
-    def start(self, skip_ip_check=False):
-        if self.process and self.process.poll() is None:
-            logger.info("[INFO] VPN процесс уже запущен.")
+    def ensure(self, reason):
+        """Поднять туннель с pool-scan. Идемпотентно. Sticky-причины: force, reactive.
+        tg-login: hold — watchdog не ротирует туннель до конца интерактивной фазы."""
+        if self._state == 'up':
             return True
-        if not self.generate_config():
-            logger.error("[КРИТИЧНО] Не найдено ни одного VPN сервера. Проверьте link*.txt")
+        if self._state == 'exhausted':
+            return False
+        if not self._pool_scan(reason):
+            return False
+        if reason in ('force', 'reactive'):
+            self._reason = reason
+        self._state = 'up'
+        self._hold_reason = reason if reason == 'tg-login' else None
+        self._start_watchdog_if_needed()
+        return True
+
+    def release(self, reason):
+        """Погасить туннель, если его держит только эта не-sticky причина"""
+        if self._state != 'up' or self._reason in ('force', 'reactive'):
+            return False
+        if reason != self._reason:
+            return False
+        self._shutdown_tunnel()
+        return True
+
+    def rotate(self, reason):
+        """Переключиться на следующий живой сервер (pool-scan от следующего индекса)"""
+        if self._state == 'exhausted':
+            return False
+        self._audit('rotate', self._active_name(), reason)
+        self.current_proxy_idx += 1
+        return self._pool_scan(reason, rotate=True)
+
+    def is_up(self):
+        return self._state == 'up'
+
+    def socks_proxy(self):
+        """SOCKS-конфиг для pyrogram/MTProto (Q41: гибрид, SOCKS только здесь)"""
+        if self._state == 'up':
+            return dict(scheme='socks5', hostname='127.0.0.1', port=self.proxy_port, enabled=True)
+        return None
+
+    def attach_http(self, *sessions):
+        """Применить HTTP-прокси к requests-сессиям (дефолт для утилит)"""
+        if self._state == 'up':
+            for s in sessions:
+                s.proxies = {'http': self.http_proxy_url, 'https': self.http_proxy_url}
+            return True
+        return False
+
+    # --- Внутренности жизненного цикла ---
+
+    def _pool_scan(self, reason, rotate=False):
+        """Перебор пула до первого живого сервера. Максимум один полный круг."""
+        if not self.all_proxies:
+            self.all_proxies = self._load_proxies_from_files()
+        if not self.all_proxies:
+            self._state = 'exhausted'
+            self.critical_failure = True
+            logger.error("[КРИТИЧНО] Пул VPN пуст. Проверьте vpn/link*.txt")
+            self._audit('fail', 'pool', 'empty')
             return False
 
+        total = len(self.all_proxies)
+        for _ in range(total):
+            if self.stop_event.is_set():
+                return False
+            if self.current_proxy_idx >= total:
+                self.current_proxy_idx = 0
+            idx = self.current_proxy_idx
+            server = self.all_proxies[idx]
+            if self._try_start_server(server, idx, total):
+                self.active_server_name = server.get('tag', 'unknown')
+                self._state = 'up'
+                return True
+            self.current_proxy_idx += 1
+        self._state = 'exhausted'
+        self.critical_failure = True
+        logger.error("[КРИТИЧНО] Все VPN серверы исчерпаны.")
+        self._audit('fail', 'pool', 'all-dead')
+        return False
+
+    def _try_start_server(self, server, idx, total):
+        """Старт одного сервера: конфиг -> Xray -> порт -> тест. False = мёртв, следующий."""
+        config_data = self._generate_config(proxy=server)
+        try:
+            with open(self.runtime_file, 'w', encoding='utf-8') as f:
+                json.dump(config_data, f, indent=2)
+        except (OSError, TypeError):
+            return False
+
+        logger.info(f"[INFO] VPN: сервер {idx + 1}/{total} ({server.get('tag', 'unknown')})...")
         try:
             if os.path.exists(self.log_file) and os.path.getsize(self.log_file) > CONFIG["MAX_LOG_SIZE"]:
                 os.remove(self.log_file)
-        except OSError: pass
+        except OSError:
+            pass
 
-        logger.info("[INFO] Запуск процесса Xray (VPN)...")
         try:
             env = os.environ.copy()
             env['XRAY_LOCATION_ASSET'] = '/etc/xray'
-
             with open(self.log_file, 'a', encoding='utf-8') as xray_log:
-                self.process = subprocess.Popen(['xray', 'run', '-c', self.runtime_file], stdout=xray_log, stderr=subprocess.STDOUT, env=env)
-
-                if not self._wait_for_port(self.http_proxy_port, 15):
-                    logger.error(f"[КРИТИЧНО] Порт VPN ({self.http_proxy_port}) не открылся. Проверьте report/xray.log")
-                    return False
-
-                if skip_ip_check:
-                    logger.info("[INFO] VPN-туннель поднят. Ожидание команд тестирования...")
-                    return True
-
-                return self._verify_vpn_started()
+                self._process = subprocess.Popen(['xray', 'run', '-c', self.runtime_file], stdout=xray_log, stderr=subprocess.STDOUT, env=env)
+            if not self._wait_for_port(self.http_proxy_port, self.scan_timeout):
+                logger.warning(f"[ВНИМАНИЕ] Сервер {idx + 1}/{total} не открыл порт. Следующий.")
+                self._kill_process()
+                return False
+            if not self.test_tunnel():
+                logger.warning(f"[ВНИМАНИЕ] Сервер {idx + 1}/{total} не прошёл тест туннеля. Следующий.")
+                self._audit('skip', server.get('tag', 'unknown'), 'tunnel-test-failed')
+                self._kill_process()
+                return False
+            logger.info(f"[УСПЕХ] VPN-туннель активен через {server.get('tag', 'unknown')}.")
+            self._audit('start', server.get('tag', 'unknown'), 'pool-scan')
+            return True
         except OSError as e:
-            logger.error(f"[ОШИБКА] Не удалось запустить Xray: {e}")
+            logger.warning(f"[ВНИМАНИЕ] Сервер {idx + 1}/{total}: ошибка запуска Xray ({e}). Следующий.")
+            self._kill_process()
             return False
 
-    def _verify_vpn_started(self):
-        self.stop_event.wait(timeout=3)
-        if self.stop_event.is_set(): return True
-        ip_address = "Н/Д"
-        proxies = {'http': f'http://127.0.0.1:{self.http_proxy_port}', 'https': f'http://127.0.0.1:{self.http_proxy_port}'}
-        try:
-            ip_resp = requests.get('https://api.ipify.org?format=json', proxies=proxies, timeout=15)
-            if ip_resp.status_code == 200:
-                ip_address = ip_resp.json().get('ip', 'Н/Д')
-        except (requests.RequestException, ValueError) as e:  # Fix BLE001
-            logger.warning(f"[ВНИМАНИЕ] Не удалось получить IP: {e}")
+    def _kill_process(self):
+        if self._process and self._process.poll() is None:
+            self._process.terminate()
+            try:
+                self._process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+        self._process = None
 
-        logger.info(f"[УСПЕХ] VPN-туннель активирован. IP: {ip_address}")
-        self._log_vpn_event("VPN запущен", f"IP: {ip_address}")
-        if self.app.telemetry:
-            self.app.telemetry.log_vpn_event("Xray", ip_address, "started", "xray")
-        return True
+    def _shutdown_tunnel(self):
+        """Полная остановка туннеля и watchdog.
+        А-13: watchdog-сон прерывается explicitly (set + короткий wait) до join —
+        join не отваливается по таймауту на спящем в wait(60) потоке."""
+        self._hold_reason = None
+        if self._process is not None and self._process.poll() is None:
+            logger.info("[INFO] Остановка процесса Xray...")
+            self._audit('stop', self._active_name(), 'release')
+        self._watchdog_stop.set()
+        if self._watchdog_thread and self._watchdog_thread.is_alive():
+            # А-13: будим спящий wait(60) — поток выйдет в течение ~0.1с
+            self._watchdog_stop.wait(0.1)
+            self._watchdog_thread.join(timeout=3)
+        self._watchdog_stop.clear()
+        self._watchdog_thread = None
+        self._kill_process()
+        self._remove_runtime()
+        self._state = 'down'
+        self._reason = None
+
+    def _remove_runtime(self):
+        try:
+            if os.path.exists(self.runtime_file):
+                os.remove(self.runtime_file)
+        except OSError:
+            pass
 
     def stop(self):
-        if self.process and self.process.poll() is None:
-            logger.info("[INFO] Остановка процесса Xray...")
-            self.process.terminate()
-            try: self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired: self.process.kill()
-            self.process = None
-        try:
-            if os.path.exists(self.runtime_file): os.remove(self.runtime_file)
-        except OSError: pass
+        """Обёртка: полная остановка туннеля (старый контракт: безусловно)"""
+        self._shutdown_tunnel()
 
     def test_tunnel(self):
         try:
             proxies = {'http': f'http://127.0.0.1:{self.http_proxy_port}', 'https': f'http://127.0.0.1:{self.http_proxy_port}'}
             resp = requests.get('http://www.gstatic.com/generate_204', proxies=proxies, timeout=10)
             return resp.status_code == 204
-        except requests.RequestException:  # Fix BLE001
+        except requests.RequestException:  # noqa: BLE001
             return False
 
     def _watchdog_loop(self):
         failed_checks = 0
-        while not self.stop_event.wait(60):
-            if self.critical_failure or (not self.available and not self.proxies): continue
-
-            if self.process is None or self.process.poll() is not None:
-                if not self._handle_vpn_crash(): break
+        while not self._watchdog_stop.wait(60):
+            if self._state != 'up':
+                return
+            if self._hold_reason is not None:
+                # Интерактивная фаза (логин): ротация отложена до её завершения
+                continue
+            if self._process is None or self._process.poll() is not None:
+                logger.error("[КРИТИЧНО] Процесс Xray упал! Ротация...")
+                self._audit('fail', self._active_name(), 'process-crashed')
+                if not self.rotate('process-crashed'):
+                    return
                 failed_checks = 0
                 continue
-
             if self.test_tunnel():
                 failed_checks = 0
             else:
-                failed_checks = self._handle_tunnel_failure(failed_checks)
+                failed_checks += 1
+                if failed_checks >= 5:
+                    logger.error("[КРИТИЧНО] Xray завис (5 неудачных проверок). Ротация...")
+                    self._audit('fail', self._active_name(), 'tunnel-frozen')
+                    if not self.rotate('tunnel-frozen'):
+                        return
+                    failed_checks = 0
 
-    def _handle_vpn_crash(self):
-        logger.error("[КРИТИЧНО] Процесс Xray упал!")
-        return self.switch_to_next_server()
-
-    def _handle_tunnel_failure(self, failed_checks):
-        failed_checks += 1
-        if failed_checks >= 5:
-            logger.error("[КРИТИЧНО] Xray завис (5 неудачных проверок). Принудительная остановка...")
-            self.process.terminate()
-            try: self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired: self.process.kill()
-        return failed_checks
-
-    def start_watchdog(self):
-        for t in threading.enumerate():
-            if t.name == "VpnWatchdog": return
-        watchdog_thread = threading.Thread(target=self._watchdog_loop, name="VpnWatchdog", daemon=True)
-        watchdog_thread.start()
-        logger.info("[INFO] API Watchdog запущен (мониторинг каждые 60 сек).")
+    def _start_watchdog_if_needed(self):
+        if self._watchdog_thread and self._watchdog_thread.is_alive():
+            return
+        self._watchdog_stop.clear()
+        self._watchdog_thread = threading.Thread(target=self._watchdog_loop, name="VpnWatchdog", daemon=True)
+        self._watchdog_thread.start()
+        logger.info("[INFO] VPN Watchdog запущен (мониторинг каждые 60 сек).")
 
     def test_all_servers(self):
         """Массовое тестирование всех серверов из конфига"""
@@ -388,10 +509,3 @@ class VpnManager:
             print(f"{server_name:<35} | {ip_address:<18} | {Colors.GREEN}Успех{Colors.NC}")
         else:
             print(f"{server_name:<35} | {'Н/Д':<18} | {Colors.RED}Нет связи{Colors.NC}")
-
-    def _log_vpn_event(self, event_type, server_name="Н/Д"):
-        try:
-            with open(self.audit_file, 'a', encoding='utf-8') as f:
-                timestamp = datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S')
-                f.write(f"[{timestamp}] Событие: {event_type} | Сервер: {server_name}\n")
-        except OSError: pass

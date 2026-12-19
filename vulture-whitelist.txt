@@ -13,3 +13,28 @@ MailAPIService
 # Контрактный атрибут: читается ядром при финализации любого провайдера
 # (save_global_state; восстановлен Правкой 15 Спринта 2)
 VideoAPIService.current_api_pause
+
+# VpnService (редизайн Ф1-Ф5): публичное ядро вызывается динамически из 7 сценариев
+VpnManager.ensure
+VpnManager.release
+VpnManager.rotate
+VpnManager.is_up
+VpnManager.socks_proxy
+VpnManager.attach_http
+VpnManager._logout_channel
+VpnManager._revoke_own_session
+VpnManager._find_own_raw_session
+
+# Telegram-архив: интерактивные методы сервис-режимов
+TelegramArchiveProvider.auth_login
+TelegramArchiveProvider.auth_logout
+
+# Контрактный класс: инсталлируется фабрикой ядра при реализации Google Drive
+GoogleDriveAPIService
+GoogleDriveAPIService.fetch_yandex_api
+GoogleDriveAPIService.check_auth_status
+GoogleDriveAPIService.process_folder_link
+GoogleDriveAPIService.process_file_link
+GoogleDriveAPIService._oauth_credentials
+GoogleDriveAPIService._anti_collision
+GoogleDriveAPIService.oauth_login

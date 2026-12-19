@@ -1,6 +1,8 @@
 import http.cookiejar
+import json
 import os
 import random
+import sqlite3
 import time
 
 import requests
@@ -32,6 +34,8 @@ class YandexAPIService(BaseCloudProvider):
         if app.yad_token:
             self._init_auth_and_cookies(app)
 
+        # RAM-буфер кэша дерева (refresh-путь; SSOT = БД, ADR-0001)
+        self.yandex_cache = {}
         self.ban_wait_time = CONFIG["INITIAL_BAN_WAIT"]
         self.current_api_pause = 4.0
         self.consecutive_errors = 0
@@ -68,10 +72,17 @@ class YandexAPIService(BaseCloudProvider):
             methods_str = " + ".join(methods)
             app.auth_details_msg = f"Доступ к API разрешен (200 OK). В сессию загружены: {methods_str}."
             if os.path.exists(app.cookie_file) and not cookies_ok:
-                app.auth_details_msg += " (Cookies отклонены Яндексом как невалидные)."
+                if getattr(self, "last_cred_error", None) == "network":
+                    app.auth_details_msg += " (Cookies не проверены — сеть недоступна)."
+                else:
+                    app.auth_details_msg += " (Cookies отклонены Яндексом как невалидные)."
         else:
-            app.auth_status_msg = "Анонимный"
-            app.auth_details_msg = "Токен и Cookies не найдены или невалидны. Работа анонимно."
+            if getattr(self, "last_cred_error", None) == "network":
+                app.auth_status_msg = "НЕ ПРОВЕРЕНО"
+                app.auth_details_msg = "Сеть недоступна — авторизация не проверялась."
+            else:
+                app.auth_status_msg = "Анонимный"
+                app.auth_details_msg = "Токен и Cookies не найдены или невалидны. Работа анонимно."
 
     def _test_credential(self, credential, is_token=True):
         """Изолированная проверка токена или куков"""
@@ -84,8 +95,10 @@ class YandexAPIService(BaseCloudProvider):
                 sess.cookies.load(ignore_discard=True)
 
             resp = sess.get('https://cloud-api.yandex.net/v1/disk/', timeout=10)
+            self.last_cred_error = None if resp.status_code == 200 else "rejected"
             return resp.status_code == 200
         except (requests.exceptions.RequestException, http.cookiejar.LoadError, OSError):
+            self.last_cred_error = "network"
             return False
 
     def _simulate_network_issues(self):
@@ -112,35 +125,20 @@ class YandexAPIService(BaseCloudProvider):
         return False
 
     def _handle_vpn_failover(self):
-        if not (self.app.vpn_manager.available and not self.session_api.proxies):
-            return False
-        self.app.log("[INFO] Проверка доступности интернета напрямую...")
-        try:
-            test_resp = self.session_cdn.get('http://www.gstatic.com/generate_204', timeout=10)
-            if test_resp.status_code != 204:
-                self.app.log("[КРИТИЧНО] Интернет недоступен. VPN не поможет. Завершение работы (Fail-Fast).")
-                return False
-        except requests.exceptions.RequestException:
-            return False
-        self.app.log("[КРИТИЧНО] Интернет работает. Вероятно, Яндекс заблокировал IP. Запуск VPN...")
-        if self.app.vpn_manager.start():
-            if self.app.vpn_manager.test_tunnel():
-                self.app.vpn_manager.proxies = {'http': self.app.vpn_manager.http_proxy_url, 'https': self.app.vpn_manager.http_proxy_url}
-                self.session_api.proxies = self.app.vpn_manager.proxies
-                self.session_cdn.proxies = self.app.vpn_manager.proxies
-                self.app.log("[УСПЕХ] VPN-туннель активирован и протестирован. Трафик API и CDN переключен.")
-                self.app.vpn_manager.start_watchdog()
-                return True
-            else:
-                self.app.log("[ОШИБКА] VPN-туннель запущен, но тест gstatic не прошел.")
-        self.app.log("[ОШИБКА] Не удалось запустить или протестировать VPN процесс. Завершение работы (Fail-Fast).")
+        """Бан Яндекса: подъем туннеля через сервис (pool-scan выбирает живой сервер)"""
+        self.app.log("[КРИТИЧНО] Вероятна блокировка IP. Запуск VPN...")
+        if self.app.vpn_manager.ensure('reactive'):
+            self.app.vpn_manager.attach_http(self.session_api, self.session_cdn)
+            self.app.log("[УСПЕХ] VPN-туннель активирован и протестирован. Трафик API и CDN переключен.")
+            return True
+        self.app.log("[ОШИБКА] VPN-туннель не поднят (пул пуст или все серверы недоступны).")
         return False
 
     def _handle_api_429(self, resp, url, params):
         with self.app.stats_lock:
             self.app.stats['retries'] += 1
-        self.app.browser_choice = str(int(self.app.browser_choice) % 3 + 1)
-        self.session_api.headers.update(PROFILES.get(self.app.browser_choice, PROFILES['1']))
+        self.browser_choice = str(int(self.app.browser_choice) % 3 + 1)
+        self._rotate_user_agent()
         self.app.log(f"[ВНИМАНИЕ] Смена User-Agent на {self.app.browser_choice} из-за 429.")
         self.current_api_pause = min(self.MAX_API_PAUSE, self.current_api_pause * 1.5)
         retry_after = resp.headers.get('Retry-After')
@@ -148,7 +146,7 @@ class YandexAPIService(BaseCloudProvider):
         self.ban_wait_time = min(self.ban_wait_time * 2, CONFIG["MAX_BAN_WAIT"])
         self.consecutive_errors += 1
 
-        if self.consecutive_errors >= CONFIG["MAX_RETRIES"]:
+        if self.consecutive_errors >= self.app.vpn_manager.rotate_after:
             self.app.log("[КРИТИЧНО] Пауза. Сеть или API недоступны.")
             return self._recover_after_bans()
 
@@ -156,9 +154,17 @@ class YandexAPIService(BaseCloudProvider):
         self.app.stop_event.wait(timeout=wait_time)
         return 'continue'
 
+    def _rotate_user_agent(self):
+        """К-74: ротация на ОБОИХ сессиях (API и CDN — единый отпечаток клиента)"""
+        headers = PROFILES.get(self.app.browser_choice, PROFILES['1'])
+        self.session_api.headers.update(headers)
+        self.session_cdn.headers.update(headers)
+
     def _recover_after_bans(self):
+        """Провал ротации/фаиловера: сохранение опыта через ПРОВАЙДЕР-контракт
+        (save_cache у провайдера, БД-реформа) и честный апоптоз"""
         if self.session_api.proxies:
-            rotated = self.app.vpn_manager.switch_to_next_server()
+            rotated = self.app.vpn_manager.rotate('yandex-ban-under-tunnel')
         else:
             rotated = self._handle_vpn_failover()
         if rotated:
@@ -166,9 +172,9 @@ class YandexAPIService(BaseCloudProvider):
             self.ban_wait_time = CONFIG["INITIAL_BAN_WAIT"]
             self.current_api_pause = self.MIN_API_PAUSE
             return 'reset'
-        self.app.db.save_cache(self.app)
+        self.save_cache(self.app)
         self.app.db.save_global_state(self.app)
-        raise SystemExit("vpn tunnel test failed")
+        raise SystemExit("vpn rotation failed: no available tunnel server")
 
     def _handle_api_http_errors(self, resp):
         if resp.status_code in (401, 403):
@@ -222,6 +228,7 @@ class YandexAPIService(BaseCloudProvider):
         return resp_json
 
     def fetch_yandex_api(self, url, params):
+        """Ядро API-вызова: AIMD-контур, фаиловер (rotate_after), максимум 3 сброса"""
         attempt = 0
         failover_rounds = 0
         while attempt < CONFIG["MAX_RETRIES"]:
@@ -229,14 +236,11 @@ class YandexAPIService(BaseCloudProvider):
                 t = time.time()
                 if self.app.simulate_ban:
                     resp = self._simulate_network_issues()
-                    with self.app.stats_lock:
-                        self.app.stats['api_time'] += time.time() - t
-                        self.app.stats['api_req_count'] += 1
                 else:
                     resp = self.session_api.get(url, params=params, timeout=CONFIG["API_TIMEOUT"])
-                    with self.app.stats_lock:
-                        self.app.stats['api_time'] += time.time() - t
-                        self.app.stats['api_req_count'] += 1
+                with self.app.stats_lock:
+                    self.app.stats['api_time'] += time.time() - t
+                    self.app.stats['api_req_count'] += 1
 
                 result = self._get_valid_api_response(resp, url, params)
                 if result == 'retry':
@@ -245,9 +249,9 @@ class YandexAPIService(BaseCloudProvider):
                 if result == 'reset':
                     failover_rounds += 1
                     if failover_rounds > 3:
-                        self.app.db.save_cache(self.app)
+                        self.save_cache(self.app)
                         self.app.db.save_global_state(self.app)
-                        raise SystemExit("vpn tunnel test failed")
+                        raise SystemExit("failover exhausted: >3 tunnel resets without progress")
                     attempt = 0
                     continue
                 if result is None: return None
@@ -256,7 +260,7 @@ class YandexAPIService(BaseCloudProvider):
                 self.current_api_pause = max(self.MIN_API_PAUSE, self.current_api_pause - 0.1)
                 self.consecutive_errors = 0
                 return result
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 if not self._handle_api_exceptions(e, url, params):
                     raise
             attempt += 1
@@ -272,7 +276,7 @@ class YandexAPIService(BaseCloudProvider):
             if not resp: return None, None
             if '_embedded' not in resp and 'error' not in resp:
                 logger.error(f"{Colors.RED}[ТРЕВОГА: ЯНДЕКС ИЗМЕНИЛ API] Отсутствует ключ _embedded.{Colors.NC}")
-                self.app.db.save_cache(self.app)
+                self.save_cache(self.app)
                 raise SystemExit("яндекс изменил api")
             items = resp.get('_embedded', {}).get('items', [])
             if not items: break
@@ -300,6 +304,31 @@ class YandexAPIService(BaseCloudProvider):
                 self.app.log("[INFO] Проверка API: Токен валиден (200 OK).")
         except requests.exceptions.RequestException as e:
             self.app.log(f"[ВНИМАНИЕ] Ошибка проверки API: {e}")
+
+    def load_cache(self, app):
+        """Кэш дерева: отчёт о наличии (SSOT = БД; чтение фактического состояния)"""
+        c = self.app.db.conn.cursor()  # type: ignore[union-attr]
+        c.execute("SELECT count(*) FROM yandex_tree WHERE public_key=?", (app.link,))
+        count = c.fetchone()[0]
+        if count > 0 and not app.refresh_cache:
+            logger.info(f"[INFO] Кэш дерева: Найдено {count} папок в SQLite.")
+        else:
+            if app.refresh_cache:
+                logger.warning("[ВНИМАНИЕ] Режим --refresh-cache. Кэш будет сброшен.")
+            else:
+                logger.info("[INFO] Кэш дерева: Не обнаружен. Будет создан новый.")
+
+    def save_cache(self, app):
+        """RAM-буфер -> yandex_tree (refresh-путь); atomic-ошибки видимы (К-31)"""
+        if app.refresh_cache and self.yandex_cache:
+            try:
+                c = self.app.db.conn.cursor()  # type: ignore[union-attr]
+                c.execute("DELETE FROM yandex_tree WHERE public_key=?", (app.link,))
+                data = [(app.link, path, d.get('revision',''), json.dumps(d.get('items',[])), app.host_dest, int(time.time())) for path, d in self.yandex_cache.items()]
+                c.executemany("INSERT INTO yandex_tree (public_key, path, revision, items, host_dest, cached_at) VALUES (?, ?, ?, ?, ?, ?)", data)
+                self.app.db.conn.commit()  # type: ignore[union-attr]
+            except (sqlite3.DatabaseError, OSError) as e:
+                logger.warning(f"[ВНИМАНИЕ] Кэш дерева не сохранён: {e}")
 
     def map_yandex_item(self, raw_item):
         return {'api_path': raw_item.get('path', ''), 'name': raw_item.get('name', ''), 'size': raw_item.get('size', 0), 'type': raw_item.get('type', ''), 'md5': raw_item.get('md5', '')}

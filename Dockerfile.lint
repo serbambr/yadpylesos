@@ -1,9 +1,26 @@
+# ЕДИНЫЙ ОБРАЗ ЛИНТЕРОВ v2 
+# --- ЭТАП 1: gitleaks из исходников (v8.30.1 на 19.12; ldflags и тег — из релизного
+# рецепта проекта: Makefile/.goreleaser.yml: -tags gore2regex, version.Version) ---
+FROM golang:1.27-bookworm AS gitleaks-build
+ARG GITLEAKS_VERSION=v8.30.1
+# Собрано и проверено так в песочнице 19.12: dir/git-смоук, exit-коды, отчёт JSON.
+ENV GOPROXY=direct,https://goproxy.cn GOSUMDB=off GOTOOLCHAIN=local CGO_ENABLED=0
+WORKDIR /src
+RUN git clone --depth 1 --branch ${GITLEAKS_VERSION} https://github.com/gitleaks/gitleaks.git . \
+    && go mod download \
+    && go build -tags gore2regex \
+       -ldflags "-s -w -X=github.com/zricethezav/gitleaks/v8/version.Version=${GITLEAKS_VERSION}" \
+       -o /out/gitleaks
+
+# --- ЭТАП 2: единый образ со всеми линтерами ---
 FROM python:3.12-slim
-# shellcheck ставим из Debian (arm64 wheel shellcheck-py качает бинарник с GitHub,
-# недоступного из сети NAS); ruff/vulture/radon — с pypi.
-# Зеркало Яндекса: deb.debian.org (Fastly) недоступен из сети NAS
+# shellcheck из Debian (стабильно на обеих архитектурах); git — для режима
+# «gitleaks git» (скан git-истории; репозиторий обсуждаем отдельно).
 RUN sed -i 's|deb.debian.org|mirror.yandex.ru|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
-    && apt-get install -y --no-install-recommends shellcheck \
+    && apt-get install -y --no-install-recommends shellcheck git \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir radon ruff vulture
+    && pip install --no-cache-dir radon ruff vulture mypy bandit detect-secrets pip-audit pylint
+COPY --from=gitleaks-build /out/gitleaks /usr/local/bin/gitleaks
+# Самопроверка при сборке: битый gitleaks или конфликт пакетов = образ не соберётся.
+RUN gitleaks version && pip check

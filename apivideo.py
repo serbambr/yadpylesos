@@ -36,6 +36,8 @@ class VideoAPIService(BaseCloudProvider):
         self.antiban_tg_notified = False
         self.antiban_abort = False
         self.silence_grace = False
+        # К-67: однократность инфо-сообщения о тихой фазе
+        self._silence_reported = False
         # Контракт ядра: save_global_state читает атрибут у любого провайдера при финализации
         self.current_api_pause = 4.0
 
@@ -116,7 +118,7 @@ class VideoAPIService(BaseCloudProvider):
             else:
                 logger.warning(f"[ВНИМАНИЕ] В auth/{domain}.txt нет кук для {domain} (неверный формат или чужой файл). Скачивание анонимное.")
 
-        if self.app.FORCE_VPN and self.app.vpn_manager.proxies:
+        if self.app.FORCE_VPN and self.app.vpn_manager.is_up():
             proxy_port = self.app.vpn_manager.http_proxy_port
             cmd.extend(['--proxy', f'http://127.0.0.1:{proxy_port}'])
 
@@ -141,21 +143,26 @@ class VideoAPIService(BaseCloudProvider):
             print(f"\n[!] {domain} (cookies): Формат верный, но признаков залогиненной сессии нет — закрытый контент может быть недоступен.")
         print(f"[i] {domain} (cookies): Выполняется тестовый запрос...")
 
-        cmd = ['yt-dlp', '--simulate', '--no-warnings', '--cookies', cookie_file, link]
-        if self.app.FORCE_VPN and self.app.vpn_manager.proxies:
+        # К-97: один элемент — валидация кук не гоняет весь канал
+        cmd = ['yt-dlp', '--simulate', '--no-warnings', '--playlist-items', '1', '--cookies', cookie_file, link]
+        if self.app.FORCE_VPN and self.app.vpn_manager.is_up():
             proxy_port = self.app.vpn_manager.http_proxy_port
             cmd.extend(['--proxy', f'http://127.0.0.1:{proxy_port}'])
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
             output = result.stdout + result.stderr
             self._print_auth_result(domain, output)
         except subprocess.TimeoutExpired:
-            print(f"[-] {domain} (cookies): Ошибка (Таймаут). Сайт не ответил за 30 сек.")
+            print(f"[-] {domain} (cookies): Ошибка (Таймаут). Сайт не ответил за 60 сек.")
         except (subprocess.SubprocessError, OSError) as e:
             print(f"[-] {domain} (cookies): Ошибка ({e}).")
 
     def _print_auth_result(self, domain, output):
+        # Бот-проверка YouTube (без PO-токена): ответ сервера, не вердикт о куках
+        if 'The page needs to be reloaded' in output:
+            print(f"[!] {domain} (cookies): Бот-проверка YouTube (страница требует перезагрузки). Куки не отклонены — статус не определён.")
+            return
         if 'ERROR:' in output or 'Forbidden' in output or 'Sign in' in output:
             print(f"[-] {domain} (cookies): Невалидны или требуется авторизация.")
             for line in output.splitlines():
@@ -180,9 +187,10 @@ class VideoAPIService(BaseCloudProvider):
         with self.app.stats_lock:
             new_downloaded = float(size) * (1024 if 'Ki' in unit else 1024**2 if 'Mi' in unit else 1024**3)
             delta = new_downloaded - self.app.stats.get('current_file_downloaded', 0)
-            if delta > 0: self.app.stats['downloaded_bytes'] += delta
-            self.app.stats['current_file_downloaded'] = new_downloaded
-            self.app.stats['current_file_total'] = new_downloaded / (float(pct) / 100) if float(pct) > 0 else 0
+            if delta > 0:
+                self.app.stats['downloaded_bytes'] += delta
+                self.app.stats['current_file_downloaded'] = new_downloaded
+                self.app.stats['current_file_total'] = new_downloaded / (float(pct) / 100) if float(pct) > 0 else 0
 
         if time.time() - self.app.last_log_time > CONFIG["STATUS_LOG_INTERVAL"]:
             self.app.log(f"[СТАТУС] 📹 {pct}% of {size}{unit} | Ск: {speed}{sp_unit} | ETA: {eta}")
@@ -193,19 +201,27 @@ class VideoAPIService(BaseCloudProvider):
             with self.app.stats_lock:
                 total_size = self.app.stats.get('current_file_total', 0)
                 if total_size > 0:
-                    self.app.stats['current_file_downloaded'] = total_size * (curr_frag / total_frag)
+                    frag_downloaded = total_size * (curr_frag / total_frag)
+                    prev = self.app.stats.get('current_file_downloaded', 0)
+                    if frag_downloaded > prev:
+                        self.app.stats['downloaded_bytes'] += (frag_downloaded - prev)
+                        self.app.stats['current_file_downloaded'] = frag_downloaded
 
         if time.time() - self.app.last_log_time > CONFIG["STATUS_LOG_INTERVAL"]:
             self.app.log(f"[СКАЧИВАНИЕ] 📹 Фрагмент {curr_frag}/{total_frag}")
             self.app.last_log_time = time.time()
 
     def _process_ytdlp_line(self, part):
-        """Обработка одной строки вывода yt-dlp"""
+        """Обработка одной строки вывода yt-dlp.
+        В-Г: готовность файла — факт размера с диска (триггер: Metadata-строка,
+        файл уже переконтейнеризован); вывод прогресса yt-dlp в PIPE нестабилен
+        (финальные [download]-строки приходят не в каждом прогоне)."""
         if 'ERROR:' in part:
             self._handle_ytdlp_error(part)
-        elif '[Merger] Merging formats into' in part:
-            with self.app.stats_lock:
-                self.app.stats['downloaded'] += 1
+        elif '[Metadata] Adding metadata to' in part:
+            self._register_completed_file(part)
+            logger.info(f"[yt-dlp] {part}")
+        elif '[Merger] Merging formats into' in part or 'Remuxing video from' in part:
             self.silence_grace = True
             logger.info(f"[yt-dlp] {part}")
         elif 'Downloading' in part and 'items' in part:
@@ -217,19 +233,44 @@ class VideoAPIService(BaseCloudProvider):
         else:
             self._handle_misc_line(part)
 
+    def _register_completed_file(self, part):
+        """В-Г: файл готов — downloaded++, bytes с диска (факт, не парсер).
+        Путь — из Metadata-строки (кавычки, .mkv после remux)."""
+        with self.app.stats_lock:
+            self.app.stats['downloaded'] += 1
+        match = re.search(r'Adding metadata to "([^"]+)"', part)
+        if match:
+            try:
+                size = os.path.getsize(match.group(1))
+                with self.app.stats_lock:
+                    self.app.stats['downloaded_bytes'] += size
+                self.app.log(f"[УСПЕХ] 📹 Готов: {os.path.basename(match.group(1))} "
+                             f"({self.app.human_readable_size(size)})", show_progress=True)
+            except OSError:
+                pass
+
     def _handle_misc_line(self, part):
         """Остальные строки: фиксация старта извлечения + сквозной лог"""
         if 'Extracting URL' in part and self.extraction_started_at is None:
             self.extraction_started_at = time.time()
             self.silence_grace = False
+            # К-67: сброс однократности сообщения о тихой фазе (новое видео)
+            self._silence_reported = False
             self._log_video_event('extract')
         logger.info(f"[yt-dlp] {part}")
 
     def _handle_format_line(self, part):
-        """Строка выбора формата: попытка скачивания (включая последующие пропуски)"""
+        """Строка выбора формата: попытка скачивания.
+        В-А: сброс счётчика файла (дельты не смешиваются между файлами);
+        В-Б: per-file старт-статус в формате Яндекса."""
         self.video_attempts += 1
         with self.app.stats_lock:
             self.app.stats['files_seen'] += 1
+            self.app.stats['current_file_downloaded'] = 0
+        match = re.search(r'\[info\] ([0-9a-f-]{36}|\w{11}): Downloading', part)
+        if match:
+            self.app.log(f"[{self.video_attempts}/{self.app.total_files}] [СКАЧИВАНИЕ] 📹 '{match.group(1)}'",
+                         show_progress=True)
         self._antiban_register_success()
         if self.extraction_started_at is not None:
             self.extraction_started_at = None
@@ -254,6 +295,11 @@ class VideoAPIService(BaseCloudProvider):
         if match:
             vid_id = match.group(1)
             if vid_id not in self.failed_links: self.failed_links.append(vid_id)
+            return
+        # К-66: провалы не-YouTube (boosty и др.) собираются тоже
+        if re.search(r'\[(boosty|rutube|vk)\]', part) and 'ERROR' in part:
+            failed_marker = part[:200]
+            if failed_marker not in self.failed_links: self.failed_links.append(failed_marker)
         if 'Forbidden' in part or '403' in part or 'Sign in' in part:
             logger.error("[ОШИБКА] Куки отклонены или требуется авторизация для этого видео.")
         if 'HTTP Error 429' in part:
@@ -283,16 +329,10 @@ class VideoAPIService(BaseCloudProvider):
         elapsed = time.time() - start_time
         with self.app.stats_lock:
             self.app.stats['cdn_time'] += elapsed
-            if self.app.stats['downloaded_bytes'] == 0 and self.app.stats['current_file_total'] > 0:
-                self.app.stats['downloaded_bytes'] += self.app.stats['current_file_total']
+            # К-62: статистика не «додумывается» — bytes растут из фактов диска (В-Г)
 
         self._write_failed_video_report()
         self._finalize_video_telemetry(elapsed)
-
-        reconciled = max(0, self.video_attempts - len(self.failed_links) - self.video_skipped)
-        with self.app.stats_lock:
-            if reconciled > self.app.stats['downloaded']:
-                self.app.stats['downloaded'] = reconciled
 
         if self.antiban_abort:
             self.last_video_error = "antiban abort: серия 429 не снялась паузами"
@@ -310,15 +350,17 @@ class VideoAPIService(BaseCloudProvider):
         return False
 
     def _write_failed_video_report(self):
-        """Отчет о нескачанных ссылках (адрес зависит от контейнера)"""
+        """Отчет о нескачанных ссылках (К-65: уникальное имя с датой)"""
         if not self.failed_links:
             return
-        report_path = f"/report/failed_video_links_{self.app.container_name}.txt"
+        stamp = datetime.now().astimezone().strftime('%Y%m%d_%H%M%S')
+        report_path = f"/report/failed_video_{self.app.container_name}_{stamp}.txt"
         try:
             with open(report_path, "w", encoding="utf-8") as f:
                 f.write(f"=== НЕ СКАЧАННЫЕ ВИДЕО ===\nДата: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
                 for vid in self.failed_links:
-                    f.write(f"https://www.youtube.com/watch?v={vid}\n")
+                    line = f"https://www.youtube.com/watch?v={vid}\n" if re.fullmatch(r'[\w-]{11}', str(vid)) else f"{vid}\n"
+                    f.write(line)
             logger.info(f"[INFO] Сформирован отчет об ошибках: {report_path}")
         except OSError:
             pass
@@ -425,10 +467,10 @@ class VideoAPIService(BaseCloudProvider):
             pot = getattr(self.app, '_pot_provider_process', None)
             if pot is not None and pot.poll() is None:
                 pot.terminate()
-                self.app._pot_provider_process = None
+                self.app._pot_provider_process = None  # type: ignore[assignment]
 
     def _monitor_ytdlp_output(self, process, timeout):
-        q = queue.Queue()
+        q: "queue.Queue" = queue.Queue()
         def reader():
             try:
                 for line in process.stdout:
@@ -451,12 +493,21 @@ class VideoAPIService(BaseCloudProvider):
         return True
 
     def _handle_silence(self, process, last_output_time, timeout):
-        """True - сессия останавливается (watchdog зависания сработал)"""
+        """True - сессия останавливается (watchdog зависания сработал).
+        К-67: тихая фаза получает потолок 3x timeout — не бесконечность."""
         if time.time() - last_output_time <= timeout:
             return False
         if self.silence_grace:
-            logger.info("[ИНФО] Тихая фаза (склейка/постобработка) длится дольше таймаута — watchdog ожидает завершения.")
-            return False
+            silence_elapsed = time.time() - last_output_time
+            grace_limit = timeout * 3
+            if silence_elapsed < grace_limit:
+                if not self._silence_reported:
+                    logger.info(f"[ИНФО] Тихая фаза (склейка/постобработка) — watchdog ожидает (потолок {grace_limit} сек).")
+                    self._silence_reported = True
+                return False
+            logger.error(f"[ОШИБКА] Тихая фаза превысила {grace_limit} сек. Принудительная остановка.")
+            process.kill()
+            return True
         logger.error(f"[ОШИБКА] yt-dlp завис (нет вывода {timeout} сек). Принудительная остановка.")
         process.kill()
         return True
@@ -467,7 +518,8 @@ class VideoAPIService(BaseCloudProvider):
             part = part.strip()
             if not part: continue
             self.app.check_status()
-            self._check_vpn_status(process)
+            if not self._check_vpn_status(process):
+                return False
             self._process_ytdlp_line(part)
             if self.antiban_abort:
                 self._abort_session(process)
@@ -483,29 +535,31 @@ class VideoAPIService(BaseCloudProvider):
             process.kill()
 
     def _check_vpn_status(self, process):
-        if not self.app.FORCE_VPN: return
+        """Контроль туннеля в видео-сессии. False = остановить сессию (К-61)"""
+        if not self.app.FORCE_VPN: return True
         vpn_mgr = self.app.vpn_manager
         if vpn_mgr.critical_failure:
-            logger.error("[КРИТИЧНО] Все VPN сервера недоступны. Остановка скачивания.")
+            logger.error("[КРИТИЧНО] Все VPN серверы недоступны. Остановка скачивания.")
             process.kill()
             return False
-        elif vpn_mgr.process and vpn_mgr.process.poll() is not None:
-            logger.warning("[ВНИМАНИЕ] VPN упал. Приостанавливаем yt-dlp (SIGSTOP)...")
-            try: os.kill(process.pid, signal.SIGSTOP)
+        if vpn_mgr.process and vpn_mgr.process.poll() is None:
+            return True
+        logger.warning("[ВНИМАНИЕ] VPN упал. Приостанавливаем yt-dlp (SIGSTOP)...")
+        try: os.kill(process.pid, signal.SIGSTOP)
+        except ProcessLookupError: pass
+        if not vpn_mgr.rotate('video-tunnel-down'):
+            logger.error("[КРИТИЧНО] Все VPN серверы недоступны. Завершение работы.")
+            self._terminate_child(process)
+            return False
+        logger.info("[УСПЕХ] VPN переключен. Возобновляем yt-dlp (SIGCONT)...")
+        if self.app.stop_event.wait(timeout=3):
+            try: os.kill(process.pid, signal.SIGCONT)
             except ProcessLookupError: pass
-            if vpn_mgr.switch_to_next_server():
-                logger.info("[УСПЕХ] VPN переключен. Возобновляем yt-dlp (SIGCONT)...")
-                if self.app.stop_event.wait(timeout=3):
-                    try: os.kill(process.pid, signal.SIGCONT)
-                    except ProcessLookupError: pass
-                    self._terminate_child(process)
-                    return False
-                try: os.kill(process.pid, signal.SIGCONT)
-                except ProcessLookupError: pass
-            else:
-                logger.error("[КРИТИЧНО] Все VPN сервера недоступны. Завершение работы.")
-                process.kill()
-                return False
+            self._terminate_child(process)
+            return False
+        try: os.kill(process.pid, signal.SIGCONT)
+        except ProcessLookupError: pass
+        return True
 
     # Заглушки методов Яндекса
     def fetch_yandex_api(self, url, params): pass

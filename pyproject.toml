@@ -4,11 +4,22 @@ target-version = "py312"
 exclude = ["backup", "testing", "__pycache__", ".ruff_cache", "build_assets"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "C90"]
-ignore = ["E701", "E702"]
+select = ["E", "F", "W", "C90", "B"]
+ignore = ["E701", "E702", "B904", "B007"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 9
 
 [tool.ruff.lint.per-file-ignores]
 "yadpylesos.py" = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+# Стартовая стратегия: ловим реальные пересечения типов, не требуя аннотаций
+disallow_untyped_defs = false
+check_untyped_defs = true
+warn_unused_ignores = false
+warn_redundant_casts = true
+# Optional-дисциплина: None-пути обязаны быть явными (наш больной класс ошибок)
+strict_optional = true

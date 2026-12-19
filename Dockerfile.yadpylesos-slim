@@ -1,11 +1,18 @@
 # ==========================================
 # Проект: Я.Д-Пылесос / YA.D-Pylesos
 # Образ: Slim (Оптимизированный)
-# Версия: 12.0
+# Версия: 14.2
 # ==========================================
 
 # Базовый образ: легкий Debian с Python 3.12
 FROM python:3.12-slim
+LABEL org.opencontainers.image.title="Я.Д-Пылесос / YA.D-Pylesos" \
+      org.opencontainers.image.description="Универсальный комбайн скачивания: Яндекс.Диск, YouTube, Boosty, Google Drive, Telegram" \
+      org.opencontainers.image.authors="serbambr" \
+      org.opencontainers.image.version="14.2" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.source="https://github.com/serbambr/yadpylesos" \
+      org.opencontainers.image.vendor="yadpylesos"
 
 # Отключаем буферизацию вывода. 
 # Это критически важно, чтобы логи Python сразу падали в docker logs без задержек.
@@ -60,7 +67,7 @@ RUN mkdir -p /etc/apt/keyrings \
 #wget https://github.com/XTLS/Xray-core/releases/download/v26.7.28/Xray-linux-arm64-v8a.zip
 COPY build_assets/Xray-linux-arm64-v8a.zip /tmp/xray.zip
 # bgutil PO-провайдер: исходники + скомпилированный build/ + node_modules (собрано на D4 через npmmirror)
-COPY build_assets/bgutil-server/server /opt/bgutil
+COPY build_assets/bgutil-server /opt/bgutil
 RUN unzip -o /tmp/xray.zip -d /tmp/xray && \
     mv /tmp/xray/xray /usr/local/bin/xray && \
     chmod +x /usr/local/bin/xray && \
@@ -78,15 +85,19 @@ ENV LC_ALL=ru_RU.UTF-8
 # Часовой пояс
 ENV TZ=Europe/Moscow
 
-# BL-Infra: Безопасность (Non-root user по умолчанию внутри контейнера)
+# BL-Infra: пользователь создан; активация — последним шагом (после apt/pip-слоёв)
 RUN groupadd -r appgroup && useradd -r -g appgroup appuser
 
 # BL-Infra: Использование requirements.txt (Pin versions)
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir -r /app/requirements.txt tgcrypto==1.2.5
 
 # Базовая команда
 CMD ["sleep", "infinity"]
+
+# BL-Infra: non-root по умолчанию (docker run --user перекрывает при запусках)
+USER appuser
 
 # BL-Infra: Умный HEALTHCHECK. Проверяет, жив ли процесс Python, а не просто открыт ли порт.
 HEALTHCHECK --interval=1m --timeout=10s --retries=3 CMD pgrep -f "yadpylesos.py" || exit 1
