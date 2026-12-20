@@ -32,11 +32,11 @@ docker run --rm --user $(id -u):$(id -g) -v "$PWD":/app -w /app yadpylesos-slim 
     apitelegram.py apicloudegoogle.py apicloudmail.py sourcemanager.py telemetry.py tgservice.py \
     || FAILED+=("py_compile")
 
-echo "=== 2/11 ruff (ошибки + сложность CC<=9) ==="
+echo "=== 2/11 ruff (ошибки) ==="
 docker run --rm --user $(id -u):$(id -g) -v "$PWD":/app -w /app "$LINT_IMAGE" ruff check . \
     || FAILED+=("ruff")
 
-echo "=== 3/11 radon (верификация CC, информационно; гейт — ruff C901) ==="
+echo "=== 3/11 radon (цикломатическая сложность, информационно) ==="
 docker run --rm --user $(id -u):$(id -g) -v "$PWD":/app -w /app "$LINT_IMAGE" \
     radon cc -s -n C yadpylesos.py apicloudyandex.py apidirect.py apivideo.py vpnmanager.py \
     apitelegram.py apicloudegoogle.py sourcemanager.py telemetry.py tgservice.py || true

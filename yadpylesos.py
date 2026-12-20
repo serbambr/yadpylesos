@@ -2289,8 +2289,8 @@ class YadpylesosMain:
         print("Выполняется запрос к API Яндекса с использованием Cookies...")
         try:
             sess = requests.Session()
-            sess.cookies = http.cookiejar.MozillaCookieJar(cookie_path)
-            sess.cookies.load(ignore_discard=True)
+            sess.cookies = http.cookiejar.MozillaCookieJar(cookie_path)  # type: ignore[assignment]
+            sess.cookies.load(ignore_discard=True)  # type: ignore[attr-defined]
             resp = sess.get('https://cloud-api.yandex.net/v1/disk/', timeout=10)
             self._print_api_response_status(resp)
         except (http.cookiejar.LoadError, OSError, requests.exceptions.RequestException) as e:

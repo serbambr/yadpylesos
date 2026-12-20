@@ -55,8 +55,8 @@ class YandexAPIService(BaseCloudProvider):
         if os.path.exists(app.cookie_file):
             cookies_ok = self._test_credential(app.cookie_file, is_token=False)
             if cookies_ok:
-                self.session_api.cookies = http.cookiejar.MozillaCookieJar(app.cookie_file)
-                try: self.session_api.cookies.load(ignore_discard=True)
+                self.session_api.cookies = http.cookiejar.MozillaCookieJar(app.cookie_file)  # type: ignore[assignment]
+                try: self.session_api.cookies.load(ignore_discard=True)  # type: ignore[attr-defined]
                 except (http.cookiejar.LoadError, OSError): pass
                 if not token_ok: app.auth_status_msg = "Cookies"
 
@@ -91,8 +91,8 @@ class YandexAPIService(BaseCloudProvider):
             if is_token:
                 sess.headers.update({'Authorization': f'OAuth {credential}'})
             else:
-                sess.cookies = http.cookiejar.MozillaCookieJar(credential)
-                sess.cookies.load(ignore_discard=True)
+                sess.cookies = http.cookiejar.MozillaCookieJar(credential)  # type: ignore[assignment]
+                sess.cookies.load(ignore_discard=True)  # type: ignore[attr-defined]
 
             resp = sess.get('https://cloud-api.yandex.net/v1/disk/', timeout=10)
             self.last_cred_error = None if resp.status_code == 200 else "rejected"
