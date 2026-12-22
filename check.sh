@@ -1,10 +1,11 @@
 #!/bin/bash
-# Единая точка проверок качества. v6 (№123): таймауты шагов 7-11 перенесены
-# ВНУТРЬ контейнеров (timeout 600 перед командой): на QNAP QTS нет /usr/bin/
-# timeout — «command not found» краснил шаги до docker; в линт-образе
-# (python:3.12-slim, Debian) coreutils есть. Остальное как в v5 (№122): зона
-# секрет-скана SCAN_FILES + .gitleaks.toml, pip-audit --timeout 120. Все шаги
-# ДО КОНЦА; ошибки не прерывают конвейер — вердикт и exit-код в финале.
+# Единая точка проверок качества. v7 (№126): шаг 10 уводим с Fastly — резолв
+# через полное зеркало (NJU; зеркало Яндекса — devpi с частичным архивом,
+# curl_cffi==0.16.3 там нет), фид уязвимостей — родной -s osv (api.osv.dev,
+# не Fastly; PYSEC-перечень тот же). Оба узла недоступны — честный красный.
+# Остальное как в v6 (№123): таймауты внутри контейнеров, зона секрет-скана
+# SCAN_FILES + .gitleaks.toml. Все шаги ДО КОНЦА; ошибки не прерывают
+# конвейер — вердикт и exit-код в финале.
 set -uo pipefail
 cd "$(dirname "$0")"
 
@@ -88,12 +89,23 @@ docker run --rm --user $(id -u):$(id -g) -v "$PWD":/app -w /app "$LINT_IMAGE" \
     apitelegram.py apicloudegoogle.py sourcemanager.py telemetry.py tgservice.py \
     || FAILED+=("pylint")
 
-echo "=== 10/11 pip-audit (уязвимости зависимостей; нужен pypi.org) ==="
+echo "=== 10/11 pip-audit (уязвимости зависимостей; нужен api.osv.dev + зеркало) ==="
+# №126 (22.12): маршрут NAS→pypi.org (Fastly) мёртв — TLS-рукопожатие не
+# завершалось и за 120 с (трейс: _service/pypi.py:64, фид, не резолв).
+# Резолв и фид у pip-audit независимы: --index-url задаёт только индекс
+# резолва (temp-venv, pip --dry-run), фид выбирался флагом -s. Итог:
+# резолв — полное зеркало NJU (в requirements.txt env-строка зеркала уже
+# была; зеркало Яндекса devpi — частичный архив, curl_cffi==0.16.3 нет),
+# фид — родной -s osv (api.osv.dev, Google, не Fastly; PYSEC-перечень тот
+# же, что у PyPI-фида). --timeout 120 оставлен для медленного резолва.
 # HOME=/tmp: без записываемого HOME у --user pip-audit падает (PermissionError).
-# --timeout 120: дефолтные 15 с рвали TLS-рукопожатие до pypi.org (19.12).
-# Выход 1 при найденных CVE.
+# Оба узла недоступны → exit 1 → красный шаг: честный провал, не «зелёный
+# пропуск». Выход 1 и при найденных CVE. Запасное зеркало (если NJU ляжет):
+# mirrors.aliyun.com/pypi/simple/ — тоже полный архив с aarch64-wheel.
 docker run --rm -e HOME=/tmp --user $(id -u):$(id -g) -v "$PWD":/app -w /app "$LINT_IMAGE" \
-    timeout 600 pip-audit --timeout 120 -r requirements.txt \
+    timeout 600 pip-audit -s osv --timeout 120 \
+    --index-url https://mirror.nju.edu.cn/pypi/web/simple/ \
+    -r requirements.txt \
     || FAILED+=("pip-audit")
 
 echo "=== 11/11 gitleaks (секреты в зоне скана, движок из исходников) ==="

@@ -187,18 +187,75 @@ class YandexAPIService(BaseCloudProvider):
         return None
 
     def _handle_api_exceptions(self, e, url, params):
+        """№125.П6: слепое ожидание 60 с заменено диагностикой доступности (см. check_api_availability).
+        Решение (пауза/пауза+VPN/остановка) принимается ПОСЛЕ выяснения, что именно недоступно."""
         if isinstance(e, requests.exceptions.Timeout):
-            self.app.set_status("[ОШИБКА: ТИП - TIMEOUT] Ожидание 60 сек")
+            self.app.set_status("[ОШИБКА: ТИП - TIMEOUT] Диагностика доступности")
         elif isinstance(e, requests.exceptions.ConnectionError):
-            self.app.set_status("[ОШИБКА: ТИП - CONNECTION] Ожидание 60 сек")
+            self.app.set_status("[ОШИБКА: ТИП - CONNECTION] Диагностика доступности")
         elif isinstance(e, requests.exceptions.RequestException):
-            self.app.set_status(f"[ОШИБКА: ТИП - UNKNOWN] {str(e)[:50]}. Ожидание 60 сек")
+            self.app.set_status(f"[ОШИБКА: ТИП - UNKNOWN] {str(e)[:50]}. Диагностика доступности")
         else:
             return False
-        logger.info(f"[АУДИТ] URL: {url}, Params: {params}")
-        self.app.stop_event.wait(timeout=60)
-        self.consecutive_errors += 1
-        return True
+        return self.check_api_availability()
+
+    def _probe_internet_same_route(self):
+        """№125: проба интернета тем же маршрутом, что и запросы к Яндексу
+        (как _check_internet у DownloadEngine: туннель поднят — через туннель, нет — напрямую).
+        204 от gstatic = интернет есть."""
+        try:
+            proxies = self.session_cdn.proxies or None
+            resp = requests.get('http://www.gstatic.com/generate_204', proxies=proxies, timeout=10)
+            return resp.status_code == 204
+        except Exception:  # noqa: BLE001
+            return False
+
+    def check_api_availability(self):
+        """№125 (п.4 + п.6): вызывается при любой ошибке недоступности API перед принятием
+        решения. Шаги: 1) прямая проба API; 2) нет — проба интернета тем же маршрутом;
+        3) интернет есть, API нет — подъём туннеля через существующий _handle_vpn_failover();
+        4) повторная проба через туннель; 5) успех — сброс ошибок, короткий ретрай;
+        провал — честная остановка по §6."""
+        try:
+            proxies = self.session_api.proxies or None
+            resp = requests.get('https://cloud-api.yandex.net/v1/disk/', proxies=proxies, timeout=10)
+            api_direct_ok = resp.status_code in (200, 401)
+        except Exception:  # noqa: BLE001
+            api_direct_ok = False
+        if api_direct_ok:
+            logger.info("[INFO] API-серверы Яндекса отвечают (прямая проба). Повтор вызова.")
+            self.consecutive_errors = 0
+            self.app.stop_event.wait(timeout=15)
+            return True
+
+        if not self._probe_internet_same_route():
+            logger.critical("[КРИТИЧНО] Интернет недоступен. Остановка: без сети продолжение невозможно.")
+            self.save_cache(self.app)
+            self.app.db.save_global_state(self.app)
+            raise SystemExit("no internet: api unreachable, internet down")
+
+        logger.warning("[ВНИМАНИЕ] API Яндекса недоступен напрямую, интернет работает. Поднимаем VPN...")
+        if not self._handle_vpn_failover():
+            logger.critical("[КРИТИЧНО] VPN-туннель не поднят. Остановка: API недоступен, обходного пути нет.")
+            self.save_cache(self.app)
+            self.app.db.save_global_state(self.app)
+            raise SystemExit("api unreachable: vpn pool exhausted")
+
+        try:
+            resp = self.session_api.get('https://cloud-api.yandex.net/v1/disk/', timeout=10)
+            api_tunnel_ok = resp.status_code in (200, 401)
+        except Exception:  # noqa: BLE001
+            api_tunnel_ok = False
+        if api_tunnel_ok:
+            logger.info("[УСПЕХ] API-серверы Яндекса отвечают через VPN. Повтор вызова.")
+            self.consecutive_errors = 0
+            self.app.stop_event.wait(timeout=15)
+            return True
+
+        logger.critical("[КРИТИЧНО] API Яндекса недоступен и через VPN. Остановка: дальнейшие попытки бессмысленны.")
+        self.save_cache(self.app)
+        self.app.db.save_global_state(self.app)
+        raise SystemExit("api unreachable after vpn failover")
 
     def _get_valid_api_response(self, resp, url, params):
         http_err = self._handle_api_http_errors(resp)
@@ -301,17 +358,25 @@ class YandexAPIService(BaseCloudProvider):
                     self.app.stop_event.wait(timeout=15)
                     self.app.auth_status_msg = "Анонимный"
             elif resp.status_code == 200:
-                self.app.log("[INFO] Проверка API: Токен валиден (200 OK).")
+                # №125.П2: дубль убран — режим авторизации уже печатается в log_startup_info
+                pass
         except requests.exceptions.RequestException as e:
             self.app.log(f"[ВНИМАНИЕ] Ошибка проверки API: {e}")
 
     def load_cache(self, app):
-        """Кэш дерева: отчёт о наличии (SSOT = БД; чтение фактического состояния)"""
+        """Кэш дерева: отчёт о наличии и возрасте (SSOT = БД; чтение фактического состояния)"""
         c = self.app.db.conn.cursor()  # type: ignore[union-attr]
         c.execute("SELECT count(*) FROM yandex_tree WHERE public_key=?", (app.link,))
         count = c.fetchone()[0]
         if count > 0 and not app.refresh_cache:
-            logger.info(f"[INFO] Кэш дерева: Найдено {count} папок в SQLite.")
+            # №125.П3: возраст кеша — решает, можно ли верить кешу без обновления
+            c.execute("SELECT MAX(cached_at) FROM yandex_tree WHERE public_key=?", (app.link,))
+            row = c.fetchone()
+            age_str = "возраст неизвестен"
+            if row and row[0]:
+                age_h = (time.time() - int(row[0])) / 3600
+                age_str = f"последний обход {time.strftime('%Y-%m-%d %H:%M', time.localtime(int(row[0])))} ({age_h:.0f} ч назад)"
+            logger.info(f"[INFO] Кэш дерева: Найдено {count} папок в SQLite, {age_str}.")
         else:
             if app.refresh_cache:
                 logger.warning("[ВНИМАНИЕ] Режим --refresh-cache. Кэш будет сброшен.")

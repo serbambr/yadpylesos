@@ -1,7 +1,7 @@
 # ==========================================
 # Проект: Я.Д-Пылесос / YA.D-Pylesos
 # Скрипт: yadpylesos.py (ядро-оркестратор)
-# Версия: 15.3 (декомпозиция: sourcemanager/telemetry/tgservice)
+# Версия: 15.4
 # ==========================================
 
 import argparse
@@ -73,7 +73,6 @@ except ValueError:
 CONFIG = {
     "CACHE_SAVE_INTERVAL": _int_env('CACHE_SAVE_INTERVAL', 300),
     "STATUS_LOG_INTERVAL": _int_env('STATUS_LOG_INTERVAL', 300),
-    "FAILED_REPORT_INTERVAL": _int_env('FAILED_REPORT_INTERVAL', 1800),
     "CHUNK_SIZE": _int_env('CHUNK_SIZE_MB', 10) * 1024 * 1024, "API_TIMEOUT": (10, 30), "CDN_TIMEOUT": (15, 60),
     "MAX_RETRIES": _int_env('MAX_RETRIES', 5), "DOWNLOAD_ATTEMPTS": _int_env('DOWNLOAD_ATTEMPTS', 2), "MAX_BAN_WAIT": 300, "INITIAL_BAN_WAIT": 30,
     "MAX_LOG_SIZE": _log_size_bytes,
@@ -143,6 +142,10 @@ PROFILES = {
 
 _SECRET_RE = re.compile(r'(token|access_token|oauth_token|client_secret)=[^\s&]+')
 
+# №125.П8: единый предикат Яндекс-ссылки: disk.yandex.<любой домен> + yadi.sk + yandex.<домен>/i/
+# (пользователь писал ссылку disk.yandex.ru; точечные подстроки ломаются на yadi.sk и иных TLD)
+_YANDEX_LINK_RE = re.compile(r'(?:^|/)(?:disk\.yandex\.[a-z]+|yadi\.sk)(?:/|$)|yandex\.[a-z]+/i/')
+
 class SecretFilter(logging.Filter):
     """К-25б: маскировка секретов в msg И в args ( %-форматирование)"""
     def filter(self, record):
@@ -151,6 +154,17 @@ class SecretFilter(logging.Filter):
             record.args = tuple(
                 _SECRET_RE.sub(r'\1=[СЕКРЕТ]', a) if isinstance(a, str) else a
                 for a in record.args)
+        return True
+
+
+_ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
+
+
+class AnsiStripFilter(logging.Filter):
+    """№125.П6: файловый лог — чистый текст; ESC-коды Colors.* вычищаются на выходе.
+    Консоль не затрагивается (цвета остаются)."""
+    def filter(self, record):
+        record.msg = _ANSI_RE.sub('', str(record.msg))
         return True
 
 logger = logging.getLogger("YaD-Pylesos")
@@ -214,6 +228,39 @@ class DatabaseManager:
             logger.error(f"[АПОПТОЗ] Не удалось поместить БД в карантин: {ex}")
             raise SystemExit(1)
 
+    def _create_schema(self, c):
+        """№125-R1: DDL-скелет (все CREATE/ALTER в одном месте; init_db — только connect/PRAGMA)."""
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("CREATE TABLE IF NOT EXISTS local_files (path TEXT PRIMARY KEY, size INTEGER, md5_local TEXT, seen_on_yandex INTEGER DEFAULT 0, mtime INTEGER DEFAULT 0, scanned INTEGER DEFAULT 0)")
+        c.execute("CREATE TABLE IF NOT EXISTS download_queue (api_path TEXT PRIMARY KEY, local_path TEXT, yandex_size INTEGER, status TEXT, attempts INTEGER DEFAULT 0, last_tried INTEGER DEFAULT 0)")
+        # №105: миграция существующей БД — добавить историю попыток failed-записей
+        _q_cols = [r[1] for r in c.execute("PRAGMA table_info(download_queue)")]
+        if "attempts" not in _q_cols: c.execute("ALTER TABLE download_queue ADD COLUMN attempts INTEGER DEFAULT 0")
+        if "last_tried" not in _q_cols: c.execute("ALTER TABLE download_queue ADD COLUMN last_tried INTEGER DEFAULT 0")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_local_path ON local_files(path)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_queue_status ON download_queue(status)")
+        c.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS yandex_tree (public_key TEXT, path TEXT, revision TEXT, items TEXT, host_dest TEXT, cached_at INTEGER, PRIMARY KEY (public_key, path))")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_tree_path ON yandex_tree(path)")
+        c.execute("CREATE TABLE IF NOT EXISTS google_tree ("
+                  "public_key TEXT, gpath TEXT, gid TEXT, name TEXT, size INTEGER, "
+                  "md5 TEXT, mime TEXT, is_folder INTEGER, cached_at INTEGER, "
+                  "PRIMARY KEY (public_key, gpath))")
+        c.execute("CREATE TABLE IF NOT EXISTS mail_tree ("
+                  "public_key TEXT, mpath TEXT, item_id TEXT, name TEXT, size INTEGER, "
+                  "md5 TEXT, is_folder INTEGER, cached_at INTEGER, "
+                  "PRIMARY KEY (public_key, mpath))")
+        c.execute("DROP TABLE IF EXISTS tg_history")
+
+    def _compact_wal_if_large(self, c):
+        """№125-R1: слияние WAL >100 МБ (редкий случай, отдельной проверкой)."""
+        wal_file = self.db_file + "-wal"
+        if os.path.exists(wal_file) and os.path.getsize(wal_file) > 100 * 1024 * 1024:
+            logger.warning("[ВНИМАНИЕ] Обнаружен большой WAL-файл. Слияние...")
+            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            logger.info("[УСПЕХ] WAL слит.")
+
     def init_db(self, read_only=False):
         """Скелет БД: базовые таблицы + деревья провайдеров (модель «без миграций»)."""
         try:
@@ -226,35 +273,8 @@ class DatabaseManager:
             c.execute("PRAGMA busy_timeout = 30000")
 
             if not read_only:
-                c.execute("PRAGMA journal_mode=WAL")
-                c.execute("PRAGMA synchronous=NORMAL")
-                c.execute("CREATE TABLE IF NOT EXISTS local_files (path TEXT PRIMARY KEY, size INTEGER, md5_local TEXT, seen_on_yandex INTEGER DEFAULT 0, mtime INTEGER DEFAULT 0, scanned INTEGER DEFAULT 0)")
-                c.execute("CREATE TABLE IF NOT EXISTS download_queue (api_path TEXT PRIMARY KEY, local_path TEXT, yandex_size INTEGER, status TEXT, attempts INTEGER DEFAULT 0, last_tried INTEGER DEFAULT 0)")
-                # №105: миграция существующей БД — добавить историю попыток failed-записей
-                _q_cols = [r[1] for r in c.execute("PRAGMA table_info(download_queue)")]
-                if "attempts" not in _q_cols: c.execute("ALTER TABLE download_queue ADD COLUMN attempts INTEGER DEFAULT 0")
-                if "last_tried" not in _q_cols: c.execute("ALTER TABLE download_queue ADD COLUMN last_tried INTEGER DEFAULT 0")
-                c.execute("CREATE INDEX IF NOT EXISTS idx_local_path ON local_files(path)")
-                c.execute("CREATE INDEX IF NOT EXISTS idx_queue_status ON download_queue(status)")
-                c.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
-                c.execute("CREATE TABLE IF NOT EXISTS yandex_tree (public_key TEXT, path TEXT, revision TEXT, items TEXT, host_dest TEXT, cached_at INTEGER, PRIMARY KEY (public_key, path))")
-                c.execute("CREATE INDEX IF NOT EXISTS idx_tree_path ON yandex_tree(path)")
-                c.execute("CREATE TABLE IF NOT EXISTS google_tree ("
-                          "public_key TEXT, gpath TEXT, gid TEXT, name TEXT, size INTEGER, "
-                          "md5 TEXT, mime TEXT, is_folder INTEGER, cached_at INTEGER, "
-                          "PRIMARY KEY (public_key, gpath))")
-                c.execute("CREATE TABLE IF NOT EXISTS mail_tree ("
-                          "public_key TEXT, mpath TEXT, item_id TEXT, name TEXT, size INTEGER, "
-                          "md5 TEXT, is_folder INTEGER, cached_at INTEGER, "
-                          "PRIMARY KEY (public_key, mpath))")
-                c.execute("DROP TABLE IF EXISTS tg_history")
-
-                wal_file = self.db_file + "-wal"
-                if os.path.exists(wal_file) and os.path.getsize(wal_file) > 100 * 1024 * 1024:
-                    logger.warning("[ВНИМАНИЕ] Обнаружен большой WAL-файл. Слияние...")
-                    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    logger.info("[УСПЕХ] WAL слит.")
-
+                self._create_schema(c)
+                self._compact_wal_if_large(c)
                 self.conn.commit()
         except sqlite3.OperationalError as e:
             if "locked" in str(e) or "busy" in str(e):
@@ -533,7 +553,8 @@ class ScannerAgent:
         k = self.app.stats['skipped']
         to_download = max(n - k - len(self.app.failed_retry_list), 0)
         breakdown = f" (нет на диске {self.app.stats['queued_missing']}, размер не совпал {self.app.stats['queued_size_mismatch']})"  # №118
-        self.app.log(f"[БД] failed {len(self.app.failed_records)}; закрыто {closed} → done; исчезли {gone}; остались {len(self.app.failed_retry_list)} → ретрай в конце; листинг {n}, скачано {k}, качать {to_download}{breakdown}")
+        # №125.П4: k — это пропущенные («уже на диске»), а не скачанные за сессию
+        self.app.log(f"[БД] failed {len(self.app.failed_records)}; закрыто {closed} → done; исчезли {gone}; остались {len(self.app.failed_retry_list)} → ретрай в конце; листинг {n}, уже на диске {k}, к скачиванию {to_download}{breakdown}")
         if 0 < gone <= 10:
             for name in gone_names:
                 self.app.log(f"[БД] Исчез из листинга: {name}")
@@ -696,7 +717,8 @@ class ScannerAgent:
         return in_scope
 
     def process_orphan_files(self, dest):
-        logger.info("=== Проверка осиротевших файлов ===")
+        # №125.П6: дословный заголовок из разбора лога (что именно значит «осиротевший»)
+        logger.info("=== Проверка осиротевших файлов (есть на диске, но нет по ссылке) ===")
         orphan_files = self._collect_orphans()  # №117
         orphan_files = self._scope_orphans_to_listing(orphan_files)  # №118
         total_orphan_count = len(orphan_files)
@@ -748,22 +770,30 @@ class ScannerAgent:
                                 cleaned_count += 1
             except OSError: pass
         if os.path.exists(dest): scan_for_junk(dest)
-        if cleaned_count > 0: self.app.log(f"[УСПЕХ] Удалено блуждающих .part файлов: {cleaned_count}")
+        # №125.П3: ноль — тоже результат (сейчас тишина выглядела как «не проверяли»)
+        if cleaned_count > 0:
+            self.app.log(f"[УСПЕХ] Удалено блуждающих .part файлов: {cleaned_count}")
+        else:
+            self.app.log("[INFO] Орбитальная очистка: блуждающих .part не найдено.")
+
+    def _cleanup_interrupted_row(self, row):
+        """№125-R4: хвосты одного прерванного файла (.part.N, .part, .gluing)."""
+        p_path = row[0] + CONFIG["PART_EXT"] if not row[0].endswith(CONFIG["PART_EXT"]) else row[0]
+        cleaned_mt = False
+        for i in range(self.app.num_threads):
+            if os.path.exists(f"{p_path}.{i}"): os.remove(f"{p_path}.{i}"); cleaned_mt = True
+        if cleaned_mt and os.path.exists(p_path): os.remove(p_path)
+        if os.path.exists(p_path + '.gluing'):
+            logger.warning(f"  -> [ВНИМАНИЕ] Найден прерванный маркер склейки. Удаляем {p_path}")
+            os.remove(p_path + '.gluing')
+            if os.path.exists(p_path): os.remove(p_path)
 
     def cleanup_interrupted_files(self):
         interrupted = self.app.db.get_downloading_files()
         if not interrupted: return
         logger.warning(f"[ВНИМАНИЕ] Обнаружено {len(interrupted)} прерванных файлов. Проверка...")
         for row in interrupted:
-            p_path = row[0] + CONFIG["PART_EXT"] if not row[0].endswith(CONFIG["PART_EXT"]) else row[0]
-            cleaned_mt = False
-            for i in range(self.app.num_threads):
-                if os.path.exists(f"{p_path}.{i}"): os.remove(f"{p_path}.{i}"); cleaned_mt = True
-            if cleaned_mt and os.path.exists(p_path): os.remove(p_path)
-            if os.path.exists(p_path + '.gluing'):
-                logger.warning(f"  -> [ВНИМАНИЕ] Найден прерванный маркер склейки. Удаляем {p_path}")
-                os.remove(p_path + '.gluing')
-                if os.path.exists(p_path): os.remove(p_path)
+            self._cleanup_interrupted_row(row)
         self.app.db.reset_downloading()
         logger.info("[УСПЕХ] Статусы сброшены.")
 
@@ -1092,17 +1122,23 @@ class DownloadEngine:
             raise ValueError("Контракт нарушен: итоговый файл неверного размера")
         return True
 
+    def _resume_completed_part(self, p_path, dest, yandex_size, existing):
+        """№125-R5 / К-37: докачанный .part — валидация и переименование без сети.
+        None = .part не завершён (качаем по сети); True/False — итог восстановления."""
+        if existing == yandex_size and yandex_size > 0:
+            if self._validate_chunk_size(p_path, yandex_size):
+                return self._finalize_single_download(p_path, dest, yandex_size)
+            return False
+        return None
+
     def download_file_single(self, url, dest, yandex_size):
         if yandex_size < 0: raise ValueError("Контракт нарушен: yandex_size < 0")
         p_path = dest + CONFIG["PART_EXT"]
         headers, existing = self._prepare_single_download(dest, p_path, yandex_size)
         if headers is None: return True
         try:
-            if existing == yandex_size and yandex_size > 0:
-                # К-37: докачанный .part — валидация и переименование, без сети
-                if self._validate_chunk_size(p_path, yandex_size):
-                    return self._finalize_single_download(p_path, dest, yandex_size)
-                return False
+            resumed = self._resume_completed_part(p_path, dest, yandex_size, existing)
+            if resumed is not None: return resumed
             with self.app.api.session_cdn.get(url, headers=headers, stream=True, timeout=CONFIG["CDN_TIMEOUT"]) as r:
                 r.raise_for_status()
                 mode = 'ab' if r.status_code == 206 and existing > 0 else 'wb'
@@ -1266,6 +1302,11 @@ class DownloadEngine:
                 code = r.status_code
             finally:
                 r.close()
+            # №125.П9: 200/206 = жив; 403/429 = жив, но файл/запрос блокирован (в конце aske
+            # 12×403 звучали бодро, а владелец закрыл файлы); остальное — как сетевой отказ
+            if code in (403, 429):
+                self.app.log(f"[ПРОВЕРКА CDN] CDN ответил HTTP {code} — сервер доступен, запрос блокирован: файл уйдёт в failed-отчёт, продолжаем.", show_progress=True)
+                return True
             self.app.log(f"[ПРОВЕРКА CDN] CDN ответил HTTP {code} — сервер доступен, продолжаем.", show_progress=True)
             return True
         except SystemExit:
@@ -1303,6 +1344,22 @@ class DownloadEngine:
         self.app.log(f"{Colors.RED}[JIDOKA] CDN не отвечает, интернет в порядке. Остановка конвейера: Яндекс недоступен.{Colors.NC}", show_progress=True)
         return True
 
+    def _fill_download_slots(self, executor, futures, slot_counter, public_key):
+        """№125-R2: подача очереди в слоты (тело внутреннего while из phase_3)."""
+        while len(futures) < self.app.quantity_files:
+            item = self.app.db.get_pending_item()
+            # №105: ретраи failed-записей — в самом конце очереди
+            if not item and self.app.failed_retry_list:
+                item = self.app.failed_retry_list.pop(0)
+            if not item: break
+            api_path, local_path, yandex_size = item
+            self.app.db.mark_as_downloading(api_path)
+            slot_counter += 1
+            slot_num = (slot_counter % self.app.quantity_files) + 1
+            future = executor.submit(self.process_download_attempt, api_path, local_path, yandex_size, public_key, slot_num, self.app.quantity_files)
+            futures[future] = (api_path, local_path)
+        return slot_counter
+
     def phase_3_download_queue(self, public_key):
         self.public_key = public_key
         self.app.total_queue_count = self.app.db.get_queue_count(DownloadStatus.PENDING) + len(self.app.failed_retry_list)
@@ -1317,18 +1374,7 @@ class DownloadEngine:
             futures: dict = {}
             slot_counter = 0
             while True:
-                while len(futures) < self.app.quantity_files:
-                    item = self.app.db.get_pending_item()
-                    # №105: ретраи failed-записей — в самом конце очереди
-                    if not item and self.app.failed_retry_list:
-                        item = self.app.failed_retry_list.pop(0)
-                    if not item: break
-                    api_path, local_path, yandex_size = item
-                    self.app.db.mark_as_downloading(api_path)
-                    slot_counter += 1
-                    slot_num = (slot_counter % self.app.quantity_files) + 1
-                    future = executor.submit(self.process_download_attempt, api_path, local_path, yandex_size, public_key, slot_num, self.app.quantity_files)
-                    futures[future] = (api_path, local_path)
+                slot_counter = self._fill_download_slots(executor, futures, slot_counter, public_key)
 
                 if not futures: break
 
@@ -1341,9 +1387,7 @@ class DownloadEngine:
                         return
 
                 self.app.check_status()
-                # №112: единый отчёт за сессию, буфер не очищается; каденс 1800 с (FAILED_REPORT_INTERVAL)
-                if self.app.failed_downloads and time.time() - self.app.last_report_time > CONFIG["FAILED_REPORT_INTERVAL"]:
-                    self.generate_failed_report(public_key)
+                # №125.П5: каденс 1800 с удалён — отчёт выгружается один раз, в _finalize_process_all
 
     def generate_failed_report(self, public_key):
         if not self.app.failed_downloads: return
@@ -1352,10 +1396,12 @@ class DownloadEngine:
             session_stamp = self.app.start_time.strftime('%Y%m%d_%H%M%S')
             self.app.failed_report_path = f"/report/failed_{self.app.container_name}_{session_stamp}.txt"
         with open(self.app.failed_report_path, "w", encoding="utf-8") as f:
-            f.write(f"=== ОТЧЕТ О ПРОБЛЕМНЫХ ФАЙЛАХ ===\nДата: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S')}\nВсего записей: {len(self.app.failed_downloads)}\n\n")
+            f.write(f"=== ОТЧЕТ О ПРОБЛЕМНЫХ ФАЙЛАХ ===\nДата: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S')}\nВсего записей: {len(self.app.failed_downloads)}\n")
+            # №125.П5: браузерная ссылка источника (параметр public_key), не прямая CDN-ссылка
+            f.write(f"Публичная ссылка: {public_key}\n")
+            f.write("Пометка: публикация принадлежит владельцу — ссылка может перестать действовать; воспользоваться сразу после окончания скачивания.\n\n")
             f.writelines(f"Локальный путь: {item['local_path']}\nПуть на Яндексе: {item['api_path']}\n---\n" for item in self.app.failed_downloads)
         self.app.chown_file(self.app.failed_report_path)
-        self.app.last_report_time = time.time()
         self.app.log(f"[INFO] Сформирован отчет об ошибках: {self.app.failed_report_path} (записей: {len(self.app.failed_downloads)})")
 
     def _calculate_local_md5(self, local_path):
@@ -1493,17 +1539,11 @@ class YadpylesosMain:
 
     def __init__(self):
         self._init_args()
+        self._validate_int_args()
 
         self.quantity_files = self.args.quantity_files
-        if not 1 <= self.quantity_files <= 8:
-            print("[КРИТИЧНО] --quantity-files должно быть от 1 до 8.")
-            sys.exit(1)
-
         self.link = self.args.link
         self.total_files = self.args.total_files
-        if self.total_files < 0:
-            print(f"{Colors.RED}[КРИТИЧНО] total_files не может быть отрицательным. Установлено в 0.{Colors.NC}")
-            self.total_files = 0
 
         self.browser_choice = self.args.browser_choice
         self.container_name = self.args.container_name
@@ -1521,9 +1561,6 @@ class YadpylesosMain:
         self.docker_img = self.args.docker_img or 'yadpylesos-slim'
 
         self.num_threads = self.args.num_threads
-        if not 1 <= self.num_threads <= 8:
-            print("[КРИТИЧНО] --num-threads от 1 до 8")
-            sys.exit(1)
 
         self.multithread_size = CONFIG["MULTITHREAD_SIZE_MB"] * 1024 * 1024
 
@@ -1548,6 +1585,7 @@ class YadpylesosMain:
         self.stats = {'skipped': 0, 'downloaded': 0, 'errors': 0, 'transfer_errors': 0, 'retries': 0, 'files_seen': 0, 'dirs_seen': 0, 'downloaded_bytes': 0, 'zero_byte_created': 0, 'zero_byte_deleted': 0, 'moved_extra': 0, 'orphan_total': 0, 'api_time': 0.0, 'sleep_time': 0.0, 'cdn_time': 0.0, 'downloading': 0, 'queued_bytes': 0, 'in_progress_bytes': 0, 'io_latency_ms': 0.0, 'api_req_count': 0, 'peak_cpu_temp': 0.0, 'peak_load_avg': 0.0, 'peak_io_latency_ms': 0.0, 'current_file_total': 0, 'current_file_downloaded': 0, 'queued_missing': 0, 'queued_size_mismatch': 0, 'orphans_out_of_scope': 0}
         self.failed_downloads = []
         self.failed_report_path = None  # №112: путь единого failed-отчёта (создаётся при первой выгрузке)
+        # №125.П5: last_report_time удалён вместе с каденсом выгрузки (отчёт — один, в конце)
         self.failed_records = {}
         self.failed_retry_list = []
         # №118: корни верхнего уровня листинга (скоуп поиска сирот)
@@ -1555,7 +1593,6 @@ class YadpylesosMain:
         self.disk_full_abort = False
         self.last_log_time = time.time()
         self.last_cache_save_time = time.time()
-        self.last_report_time = time.time()
         self.last_trace_time = time.time()
         self.last_trace_bytes = 0  # type: float
         self.current_status = "Инициализация"
@@ -1575,6 +1612,12 @@ class YadpylesosMain:
         self.start_time = datetime.now().astimezone()  # №112: время старта сессии (штамп имени failed-отчёта)
         self.LOG_FILE = os.path.join(REPORT_DIR, f"{self.container_name}_{self.start_time.strftime('%Y%m%d_%H%M%S')}.txt")
 
+        self._init_logging()
+
+        self._init_core_components()
+
+    def _init_logging(self):
+        """№125-R3: два хендлера (консоль с цветами, файл — чистый текст + ANSI-фильтр №125.П6)."""
         logger.setLevel(logging.DEBUG)
         ch = logging.StreamHandler()
         ch.setLevel(logging.INFO if not self.verbose else logging.DEBUG)
@@ -1587,9 +1630,20 @@ class YadpylesosMain:
             fh.setLevel(logging.DEBUG)
             fh.setFormatter(logging.Formatter('[%(asctime)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
             fh.addFilter(SecretFilter())
+            fh.addFilter(AnsiStripFilter())  # №125.П6
             logger.addHandler(fh)
 
-        self._init_core_components()
+    def _validate_int_args(self):
+        """№125-R3: числовые аргументы — валидация до старта (Zero Trust к вводу)."""
+        if not 1 <= self.args.quantity_files <= 8:
+            print("[КРИТИЧНО] --quantity-files должно быть от 1 до 8.")
+            sys.exit(1)
+        if not 1 <= self.args.num_threads <= 8:
+            print("[КРИТИЧНО] --num-threads от 1 до 8")
+            sys.exit(1)
+        if self.args.total_files < 0:
+            print(f"{Colors.RED}[КРИТИЧНО] total_files не может быть отрицательным. Установлено в 0.{Colors.NC}")
+            self.args.total_files = 0
 
     def _init_core_components(self):
         """Инициализация БД, телеметрии, провайдера, сканера, движка, VPN, TG"""
@@ -1618,7 +1672,7 @@ class YadpylesosMain:
         if self.link == 'direct_links':
             from apidirect import DirectAPIService
             return DirectAPIService(self), False
-        if "disk.yandex.ru" in self.link or "yandex.ru/i/" in self.link:
+        if _YANDEX_LINK_RE.search(self.link):  # №125.П8
             from apicloudyandex import YandexAPIService
             return YandexAPIService(self), False
         if "drive.google.com" in self.link or "docs.google.com" in self.link:
@@ -1920,22 +1974,28 @@ class YadpylesosMain:
         return False
 
     def preflight_check(self):
+        """№125.П2: молчаливый 'пройдена' -> перечень фактически проверенного (наблюдаемость)"""
         self._check_required_dirs()
+        dirs_ok = "каталоги (db/report/download) доступны на запись"
         try: os.chmod("/db", 0o700)
         except OSError: pass
         self._cleanup_old_logs()
+        inodes_ok = "иноды не проверялись"
         try:
             statvfs = os.statvfs("/download")
             if statvfs.f_favail < 1000:
                 print(f"{Colors.RED}[КРИТИЧНО] Недостаточно инодов: {statvfs.f_favail}{Colors.NC}")
                 raise SystemExit(1)
+            inodes_ok = f"свободных инодов: {statvfs.f_favail} (порог 1000)"
         except OSError: pass
+        net_ok = "сеть не проверялась"
         try:
             requests.get('https://ya.ru', timeout=3)
+            net_ok = "сеть доступна (ya.ru)"
         except requests.exceptions.RequestException:
             print(f"{Colors.RED}[КРИТИЧНО] Нет сетевого соединения (ya.ru недоступен).{Colors.NC}")
             raise SystemExit(1)
-        logger.info("[INFO] Предстартовая проверка пройдена.")
+        logger.info(f"[INFO] Предстартовая проверка: {dirs_ok}; {inodes_ok}; {net_ok}.")
 
     def detect_disk_type(self):
         try:
@@ -2129,19 +2189,34 @@ class YadpylesosMain:
         except OSError as e:
             logger.warning(f"[ПУСК] Устройства не определены: {e}")
 
+    def _host_quarantine_path(self):
+        """№125.П1: хост-путь карантина для [ПУСК] — реверс ремапа №110.
+        Обёртка (--move-extra-path) передаёт контейнерный путь /download/<rel>, если
+        карантин лежит внутри папки скачивания, иначе путь совпадает с хост-пути.
+        Внутри /download заменим префикс на host_dest; наружу — вернуть как есть."""
+        if not self.move_extra_path:
+            return ''
+        if self.move_extra_path.startswith(DOWNLOAD_DIR + '/'):
+            rel = self.move_extra_path[len(DOWNLOAD_DIR) + 1:]
+            return os.path.join(self.host_dest, rel)
+        return self.move_extra_path
+
     def _log_run_parameters(self):
         """№116: параметры запуска — самым первым блоком лога (наблюдаемость инцидентов)."""
         logger.info("=== ПАРАМЕТРЫ ЗАПУСКА ===")
-        logger.info(f"[ПУСК] Образ: {self.docker_img} | Контейнер: {self.container_name}")
+        # №125.П1: только хост-пути и имя контейнера; контейнерные пути (/download и ремап
+        # №110) не информативны, наименование образа не несёт информации о запуске
+        logger.info(f"[ПУСК] Контейнер: {self.container_name}")
         logger.info(f"[ПУСК] Ссылка: {self.link}")
-        logger.info(f"[ПУСК] Назначение (хост): {self.host_dest} | Скачивание (контейнер): /download")
-        logger.info(f"[ПУСК] Карантин: {self.move_extra_path or 'не задан'}")
+        logger.info(f"[ПУСК] Назначение: {self.host_dest}")
+        logger.info(f"[ПУСК] Карантин: {self._host_quarantine_path() or 'не задан'}")
         logger.info(f"[ПУСК] Потоки: {self.num_threads} | Параллельно файлов: {self.quantity_files}")
+        logger.info(f"[ПУСК] Ожидаемое количество файлов: {self.total_files or 'не задано'}")
         logger.info(f"[ПУСК] Флаги: {self._collect_run_flags()}")
         self._log_devices_mode()
         try:
-            db_kb = os.path.getsize(self.db_file) // 1024
-            logger.info(f"[ПУСК] БД: {self.db_file} ({db_kb} КБ)")
+            db_size = os.path.getsize(self.db_file)
+            logger.info(f"[ПУСК] БД: {self.db_file} ({self.human_readable_size(db_size)})")
         except OSError:
             logger.info(f"[ПУСК] БД: {self.db_file} (новая, будет создана)")
 
@@ -2181,7 +2256,7 @@ class YadpylesosMain:
         if self.link.startswith('tg:') or 't.me/' in self.link:
             self._print_telegram_auth_status()
             return
-        if "disk.yandex.ru" in self.link or "yandex.ru/i/" in self.link:
+        if _YANDEX_LINK_RE.search(self.link):  # №125.П8
             self._print_yandex_auth_status()
             return
         if "drive.google.com" in self.link or "docs.google.com" in self.link:
@@ -2333,6 +2408,22 @@ class YadpylesosMain:
             raise SystemExit(f"Видео-движок завершился с ошибкой. {self.api.last_video_error or 'Подробности в логе контейнера.'}")
         return True
 
+    def _run_google_provider(self, public_key, dest):
+        """№125-R6: google-конвейер (из process_all — снижение сложности метода)."""
+        self._init_vpn()
+        self.api.preflight_api_check()
+        logger.info("=== ЗАПУСК GOOGLE-СКАЧИВАНИЯ ===")
+        gid = self.api._extract_id(self.link)
+        if not gid:
+            logger.error("[ОШИБКА GOOGLE] ID не распознан в ссылке.")
+            return False
+        if '/folders/' in self.link:
+            ok = self.api.process_folder_link(gid, dest)
+        else:
+            ok = self.api.process_file_link(gid, dest)
+        self._finalize_process_all(public_key)
+        return ok and not self.disk_full_abort
+
     def process_all(self, public_key, dest="/download"):
         self._log_run_parameters()  # №116: параметры запуска — первый блок лога
         self._cleanup_old_logs()
@@ -2362,19 +2453,7 @@ class YadpylesosMain:
             return ok
 
         if self.is_google_provider:
-            self._init_vpn()
-            self.api.preflight_api_check()
-            logger.info("=== ЗАПУСК GOOGLE-СКАЧИВАНИЯ ===")
-            gid = self.api._extract_id(self.link)
-            if not gid:
-                logger.error("[ОШИБКА GOOGLE] ID не распознан в ссылке.")
-                return False
-            if '/folders/' in self.link:
-                ok = self.api.process_folder_link(gid, dest)
-            else:
-                ok = self.api.process_file_link(gid, dest)
-            self._finalize_process_all(public_key)
-            return ok and not self.disk_full_abort
+            return self._run_google_provider(public_key, dest)
 
         if self.is_video_provider:
             return self._run_video_pipeline(public_key, dest)
@@ -2532,6 +2611,14 @@ class YadpylesosMain:
             self.vpn_manager.stop()
         sys.exit(0)
 
+    def _exit_code_from_system_exit(self, e):
+        """№125-R7: код выхода и критическое сообщение при SystemExit (№32)."""
+        exit_code = e.code if isinstance(e.code, int) else 1
+        if exit_code != 0:
+            msg = str(e.code) if isinstance(e.code, str) and e.code else "Скрипт остановлен сигналом или критической ошибкой"
+            return exit_code, msg
+        return exit_code, ""
+
     def run(self):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, self.signal_handler)
@@ -2552,9 +2639,7 @@ class YadpylesosMain:
         except SystemExit as e:
             # №32: штатное сохранение (кэш/БД/wal) при остановке по сигналу — здесь, не в обработчике
             self._finalize_process_all(self.link)
-            exit_code = e.code if isinstance(e.code, int) else 1
-            if exit_code != 0:
-                critical_error = str(e.code) if isinstance(e.code, str) and e.code else "Скрипт остановлен сигналом или критической ошибкой"
+            exit_code, critical_error = self._exit_code_from_system_exit(e)
         except Exception as e:  # noqa: BLE001
             translated_err = self.tg._translate_error(str(e))
             logger.critical(f"[КРИТИЧНО] {translated_err}")
@@ -2563,15 +2648,21 @@ class YadpylesosMain:
             self._finalize_execution(exit_code, critical_error)
 
     def _print_final_report(self):
-        logger.info("\n=== ИТОГОВЫЙ ОТЧЕТ ===")
+        # №125.П4: дублирующий \n давал пустую строку перед заголовком в каждой записи лога
+        logger.info("=== ИТОГОВЫЙ ОТЧЕТ ===")
         logger.info(f"Увидено файлов: {self.stats['files_seen']}")
-        logger.info(f"Пропущено: {self.stats['skipped']}")
-        logger.info(f"Скачано: {self.stats['downloaded']}")
+        # №125.П4: «есть на диске» — причина пропуска, а не «пропущено вообще»
+        logger.info(f"Пропущено файлов (есть на диске): {self.stats['skipped']}")
+        logger.info(f"Скачано файлов: {self.stats['downloaded']}")
         logger.info(f"Размер: {self.human_readable_size(self.stats['downloaded_bytes'])}")
         logger.info(f"Ошибок: {self.stats['errors']}")
+        # №125.П4: failed-отчёт уже выгружен в _finalize_process_all — сюда только ссылка на него
+        if self.failed_downloads:
+            logger.info(f"Отчёт об ошибках: {self.failed_report_path} (записей: {len(self.failed_downloads)})")
         try:
             pending_left = self.db.get_queue_count(DownloadStatus.PENDING)
-            logger.info(f"В очереди осталось: {pending_left} {self.pluralize(pending_left, 'файл', 'файла', 'файлов')}")
+            # №125.П4: pluralize уже возвращает число вместе со словом — без повторного {pending_left}
+            logger.info(f"В очереди осталось: {self.pluralize(pending_left, 'файл', 'файла', 'файлов')}")
         except Exception:  # noqa: BLE001
             logger.info("В очереди осталось: н/д")
 

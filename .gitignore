@@ -34,10 +34,18 @@ yadpylesos
 
 # VPN (R&D)
 vpn/
-!vpn/link1.txt.example
 
 # Инструменты
 documentation/commands.md
 documention/TECHNIQUES.md
 
+#git через docker
 git.sh
+
+#база для общими принципами для 
+for_LLM
+
+#gitlesks
+gitleaks_triage.sh
+triage_report.py
+triage_summary.md
