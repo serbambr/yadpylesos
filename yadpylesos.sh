@@ -3,7 +3,7 @@
 # ==========================================
 # Проект: Я.Д-Пылесос / YA.D-Pylesos
 # Скрипт: yadpylesos.sh
-# Версия: 14.4 (модель «существует или отказ»; единый docker_run_service)
+# Версия: 15.5
 # ==========================================
 
 set -euo pipefail
@@ -76,7 +76,7 @@ LOG_OPTS="--log-opt max-size=${LOG_MAX_SIZE} --log-opt max-file=${LOG_MAX_FILES}
 
 show_help() {
     echo -e "${CYAN}=============================================${NC}"
-    echo -e " Я.Д-Пылесос ${GREEN}v14.4${NC}"
+    echo -e " Я.Д-Пылесос ${GREEN}v15.5${NC}"
     echo -e " Использование: ./yadpylesos '<Имя_контейнера>' '<Ссылка_на_источник>' '<Папка_назначения>' [Опции]"
     echo -e " Или для пакетного режима: ./yadpylesos --batch"
     echo -e "${CYAN}=============================================${NC}"
@@ -416,6 +416,7 @@ docker_run_service() {
         -v "$AUTH_DIR":/auth -v "$BASE_DIR/vpn":/vpn -v "$REPORT_DIR":/report \
         -v "$DB_DIR":/db -v "$BASE_DIR/history":/history \
         -v "$BASE_DIR/cache/yt-dlp":/cache-yt \
+        -v "$BASE_DIR/cache/pip-user":/pip-user \
         -v "$THERMAL_CPU_PATH":/sys_thermal_cpu:ro; do
         MOUNTS+=("$line")
     done

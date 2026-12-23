@@ -23,31 +23,30 @@ git clone <URL-репозитория> && cd yadpylesos
 **Артефакты сборки.** Каталог `build_assets/` содержит крупные бинарники и поставляется отдельно (не входит в репозиторий). Скачайте и разложите:
 
 ```bash
-mkdir -p build_assets
-# Xray-core для x86-64 (amd64):
-wget https://github.com/XTLS/Xray-core/releases/download/v26.7.28/Xray-linux-64.zip -O build_assets/Xray-linux-64.zip
-# bgutil PO-провайдер (исходники сервера):
+mkdir -p build_assets/xray/amd64
+# Xray-core — в подкаталог своей архитектуры (amd64 для x86-64):
+wget https://github.com/XTLS/Xray-core/releases/download/v26.7.28/Xray-linux-64.zip -O build_assets/xray/amd64/Xray-linux-64.zip
+# bgutil PO-провайдер (исходники сервера; каталог создаётся копированием — без mkdir):
 curl -sL -o /tmp/bgutil-src.tar.gz "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/archive/refs/tags/1.3.2.tar.gz"
 tar -xzf /tmp/bgutil-src.tar.gz -C /tmp/
-mkdir -p build_assets/bgutil-server
 cp -r /tmp/bgutil-ytdlp-pot-provider-1.3.2/server build_assets/bgutil-server
 ```
 
-Затем собрать серверные зависимости (Node-модули) внутри временного контейнера:
+Затем собрать серверные зависимости (Node-модули) внутри временного контейнера. Реестр — по двойной ссылке: основной npmmirror, при его отказе — registry.npmjs.org (в выводе пишется, какой сработал):
 
 ```bash
-docker run --rm -v "$PWD/build_assets/bgutil-server/server":/build -w /build node:22-slim \
-  sh -c 'npm ci --registry https://registry.npmmirror.com && npx tsc'
+docker run --rm -v "$PWD/build_assets/bgutil-server":/build -w /build node:22-slim \
+  sh -c 'npm ci --registry https://registry.npmmirror.com || { echo ">>> npm: npmmirror недоступен — перехожу на registry.npmjs.org"; npm ci --registry https://registry.npmjs.org; } && npx tsc'
 ```
 
-После этого в `build_assets/bgutil-server/server/build/main.js` должен существовать собранный сервер.
+После этого в `build_assets/bgutil-server/build/main.js` должен существовать собранный сервер — ровно этот путь ждут Dockerfile и код (`/opt/bgutil/build/main.js`). В `build_assets/xray/amd64/` должен лежать ровно один `*.zip`: сборка это проверяет и заодно запускает `xray` и загружает `canvas` bgutil — на x86-64 артефакты собираются заново на самом хосте (bgutil с `node_modules` чужой архитектуры не загрузится).
 
-> Версии Xray и bgutil должны совпадать с указанными в Dockerfile (`ARG XRAY_VERSION`, ветка/пин провайдера).
+> Версии Xray и bgutil должны совпадать с указанными в Dockerfile (комментарий над `COPY` xray, пин провайдера).
 
 ## Шаг 3. Структура каталогов
 
 ```bash
-mkdir -p auth db report vpn config history backup cache/yt-dlp
+mkdir -p auth db report vpn config history backup cache/yt-dlp cache/pip-user
 chmod 700 auth
 ```
 
@@ -78,6 +77,8 @@ CFG
 ```bash
 docker build -t yadpylesos-slim -f Dockerfile.yadpylesos-slim .
 ```
+
+Xray берётся из `build_assets/xray/amd64/`. Внешние источники идут по двойным ссылкам (apt: зеркало Яндекса → `ftp.ru.debian.org`; pip: NJU → aliyun), отказ основного виден в логе строкой `>>>`; NodeSource без запасного зеркала проверяется до установки.
 
 Проверка:
 

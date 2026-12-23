@@ -1,4 +1,4 @@
-# ЕДИНЫЙ ОБРАЗ ЛИНТЕРОВ v2 
+# ЕДИНЫЙ ОБРАЗ ЛИНТЕРОВ v3 
 # --- ЭТАП 1: gitleaks из исходников (v8.30.1 на 19.12; ldflags и тег — из релизного
 # рецепта проекта: Makefile/.goreleaser.yml: -tags gore2regex, version.Version) ---
 FROM golang:1.27-bookworm AS gitleaks-build
@@ -16,11 +16,20 @@ RUN git clone --depth 1 --branch ${GITLEAKS_VERSION} https://github.com/gitleaks
 FROM python:3.12-slim
 # shellcheck из Debian (стабильно на обеих архитектурах); git — для режима
 # «gitleaks git» (скан git-истории; репозиторий обсуждаем отдельно).
+# Двойные ссылки — как в основном образе; отказ основного источника виден в логе строкой «>>>».
+# apt: зеркало Яндекса, при отказе ftp.ru.debian.org (deb.debian.org/Fastly из сети NAS живёт через раз).
+# pip: зеркало NJU, при отказе mirrors.aliyun.com — на обеих есть все линтеры с зависимостями (wheel arm64 и x86_64).
 RUN sed -i 's|deb.debian.org|mirror.yandex.ru|g' /etc/apt/sources.list.d/debian.sources \
-    && apt-get update \
+    && if ! apt-get update; then \
+        echo ">>> apt: mirror.yandex.ru недоступен — перехожу на ftp.ru.debian.org"; \
+        sed -i 's|mirror.yandex.ru|ftp.ru.debian.org|g' /etc/apt/sources.list.d/debian.sources; \
+        apt-get update; \
+    fi \
     && apt-get install -y --no-install-recommends shellcheck git \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir radon ruff vulture mypy bandit detect-secrets pip-audit pylint
+    && ( pip install --no-cache-dir --index-url https://mirror.nju.edu.cn/pypi/web/simple/ radon ruff vulture mypy bandit detect-secrets pip-audit pylint \
+         || { echo ">>> pip: зеркало NJU недоступно — перехожу на mirrors.aliyun.com"; \
+              pip install --no-cache-dir --index-url https://mirrors.aliyun.com/pypi/simple/ radon ruff vulture mypy bandit detect-secrets pip-audit pylint; } )
 COPY --from=gitleaks-build /out/gitleaks /usr/local/bin/gitleaks
 # Самопроверка при сборке: битый gitleaks или конфликт пакетов = образ не соберётся.
 RUN gitleaks version && pip check

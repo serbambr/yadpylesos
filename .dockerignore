@@ -1,0 +1,8 @@
+# Разрешительный список: в контекст сборки попадает только то, что перечислено с «!».
+# Секреты (auth/, .env, config/, vpn/) и данные (db/, report/, cache/ ...) в контекст не уходят.
+# Новый COPY в Dockerfile — добавьте сюда строку «!путь».
+*
+!Dockerfile.yadpylesos-slim
+!Dockerfile.lint
+!requirements.txt
+!build_assets

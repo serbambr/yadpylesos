@@ -16,13 +16,28 @@ echo -e "${CYAN}=== НАЧАЛО УСТАНОВКИ Я.Д-Пылесос ===${NC
 
 # 1. Проверка Docker и прав доступа
 echo -e "${YELLOW}[1/7]${NC} Проверка Docker..."
-if docker info &> /dev/null; then
+# Проверяем сборку, а не «docker info»: на NAS (QNAP) info отвечает и без sudo,
+# а docker build без sudo падает. Проба — пустой образ из временного каталога
+# (сеть не нужна); после успешной пробы образ-проба удаляется по метке.
+build_probe() {
+    local d rc
+    d=$(mktemp -d "${TMPDIR:-/tmp}/yadpylesos-probe.XXXXXX") || return 1
+    printf 'FROM scratch\nLABEL yadpylesos.probe=1\nCOPY . /probe\n' > "$d/Dockerfile"
+    "$@" build -q "$d" > /dev/null 2>&1
+    rc=$?
+    rm -rf "$d"
+    if [ "$rc" -eq 0 ]; then
+        "$@" image prune -f --filter label=yadpylesos.probe=1 > /dev/null 2>&1 || true
+    fi
+    return "$rc"
+}
+if build_probe docker; then
     DOCKER_CMD="docker"
-elif sudo docker info &> /dev/null; then
+elif build_probe sudo docker; then
     DOCKER_CMD="sudo docker"
     echo -e "${YELLOW}Требуются права sudo для Docker.${NC}"
 else
-    echo -e "${RED}[ОШИБКА]${NC} Docker не установлен или нет прав доступа!"
+    echo -e "${RED}[ОШИБКА]${NC} Docker не установлен или нет прав на сборку!"
     echo -e "Установите Docker и добавьте пользователя в группу docker, либо запускайте скрипт с sudo."
     exit 1
 fi
@@ -30,9 +45,9 @@ echo -e "${GREEN}Docker найден и доступен.${NC}"
 
 # 2. Создание структуры папок
 echo -e "${YELLOW}[2/7]${NC} Создание структуры папок..."
-mkdir -p "$BASE_DIR/auth" "$BASE_DIR/db" "$BASE_DIR/report" "$BASE_DIR/vpn" "$BASE_DIR/config" "$BASE_DIR/history" "$BASE_DIR/backup" "$BASE_DIR/cache/yt-dlp"
+mkdir -p "$BASE_DIR/auth" "$BASE_DIR/db" "$BASE_DIR/report" "$BASE_DIR/vpn" "$BASE_DIR/config" "$BASE_DIR/history" "$BASE_DIR/backup" "$BASE_DIR/cache/yt-dlp" "$BASE_DIR/cache/pip-user"
 chmod 700 "$BASE_DIR/auth"
-echo -e "${GREEN}Папки (auth, cache/yt-dlp, config, db, history, backup, report, vpn) созданы.${NC}"
+echo -e "${GREEN}Папки (auth, cache/yt-dlp, cache/pip-user, config, db, history, backup, report, vpn) созданы.${NC}"
 
 # 3. Создание файла конфигурации config.yaml
 echo -e "${YELLOW}[3/7]${NC} Проверка config.yaml..."
@@ -55,7 +70,6 @@ echo -e "${YELLOW}[4/7]${NC} Проверка .env..."
 if [ ! -f "$BASE_DIR/.env" ]; then
     cat << 'ENV' > "$BASE_DIR/.env"
 TZ=Europe/Moscow
-MAX_RUNTIME=21600
 LOG_MAX_SIZE=10m
 LOG_MAX_FILES=5
 MAX_RETRIES=5
@@ -81,6 +95,23 @@ fi
 
 # 6. Сборка Docker-образа
 echo -e "${YELLOW}[6/7]${NC} Сборка Docker-образа yadpylesos-slim..."
+# Предпроверка артефактов: без них сборка падает лишь после долгих apt/Node-слоёв
+case "$(uname -m)" in
+    aarch64|arm64) XRAY_ARCH=arm64 ;;
+    x86_64|amd64) XRAY_ARCH=amd64 ;;
+    *) echo -e "${RED}[ОШИБКА]${NC} Неподдерживаемая архитектура: $(uname -m)."; exit 1 ;;
+esac
+MISSING=0
+ls "$BASE_DIR/build_assets/xray/$XRAY_ARCH/"*.zip > /dev/null 2>&1 \
+    || { echo -e "${RED}[ОШИБКА]${NC} Нет архива Xray: build_assets/xray/$XRAY_ARCH/*.zip"; MISSING=1; }
+[ -f "$BASE_DIR/build_assets/bgutil-server/build/main.js" ] \
+    || { echo -e "${RED}[ОШИБКА]${NC} bgutil не собран: нет build_assets/bgutil-server/build/main.js"; MISSING=1; }
+[ -d "$BASE_DIR/build_assets/bgutil-server/node_modules/canvas" ] \
+    || { echo -e "${RED}[ОШИБКА]${NC} bgutil без модулей: нет build_assets/bgutil-server/node_modules/canvas"; MISSING=1; }
+if [ "$MISSING" -ne 0 ]; then
+    echo -e "${YELLOW}[ИНФО]${NC} Артефакты готовятся по documentation/MANUAL_INSTALL.md, Шаг 2."
+    exit 1
+fi
 if [ -f "$BASE_DIR/Dockerfile.yadpylesos-slim" ]; then
     if ! $DOCKER_CMD build -t yadpylesos-slim -f "$BASE_DIR/Dockerfile.yadpylesos-slim" "$BASE_DIR"; then
         echo -e "${RED}[ОШИБКА]${NC} Не удалось собрать Docker-образ."

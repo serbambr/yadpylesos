@@ -37,7 +37,7 @@ echo "=== 2/11 ruff (ошибки) ==="
 docker run --rm --user $(id -u):$(id -g) -v "$PWD":/app -w /app "$LINT_IMAGE" ruff check . \
     || FAILED+=("ruff")
 
-echo "=== 3/11 radon (цикломатическая сложность, информационно) ==="
+echo "=== 3/11 radon (цикломатическая сложность, <=9, информационно) ==="
 docker run --rm --user $(id -u):$(id -g) -v "$PWD":/app -w /app "$LINT_IMAGE" \
     radon cc -s -n C yadpylesos.py apicloudyandex.py apidirect.py apivideo.py vpnmanager.py \
     apitelegram.py apicloudegoogle.py sourcemanager.py telemetry.py tgservice.py || true

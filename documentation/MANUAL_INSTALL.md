@@ -20,37 +20,36 @@ git clone <URL-репозитория> && cd yadpylesos
 **Артефакты сборки.** Каталог `build_assets/` содержит крупные бинарники и поставляется отдельно (не входит в репозиторий). Скачайте и разложите:
 
 ```bash
-mkdir -p build_assets
-# Xray-core для ARM64:
-wget https://github.com/XTLS/Xray-core/releases/download/v26.7.28/Xray-linux-arm64-v8a.zip -O build_assets/Xray-linux-arm64-v8a.zip
-# bgutil PO-провайдер (исходники сервера):
+mkdir -p build_assets/xray/arm64
+# Xray-core — в подкаталог своей архитектуры (arm64 для aarch64: QNAP, Synology, Raspberry Pi; amd64 для x86-64):
+wget https://github.com/XTLS/Xray-core/releases/download/v26.7.28/Xray-linux-arm64-v8a.zip -O build_assets/xray/arm64/Xray-linux-arm64-v8a.zip
+# bgutil PO-провайдер (исходники сервера; каталог создаётся копированием — без mkdir):
 curl -sL -o /tmp/bgutil-src.tar.gz "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/archive/refs/tags/1.3.2.tar.gz"
 tar -xzf /tmp/bgutil-src.tar.gz -C /tmp/
-mkdir -p build_assets/bgutil-server
 cp -r /tmp/bgutil-ytdlp-pot-provider-1.3.2/server build_assets/bgutil-server
 ```
 
-Затем собрать серверные зависимости (Node-модули) во временном контейнере:
+Затем собрать серверные зависимости (Node-модули) во временном контейнере. Реестр — по двойной ссылке: основной npmmirror, при его отказе — registry.npmjs.org (в выводе пишется, какой сработал):
 
 ```bash
-docker run --rm -v "$PWD/build_assets/bgutil-server/server":/build -w /build node:22-slim \
-  sh -c 'npm ci --registry https://registry.npmmirror.com && npx tsc'
+docker run --rm -v "$PWD/build_assets/bgutil-server":/build -w /build node:22-slim \
+  sh -c 'npm ci --registry https://registry.npmmirror.com || { echo ">>> npm: npmmirror недоступен — перехожу на registry.npmjs.org"; npm ci --registry https://registry.npmjs.org; } && npx tsc'
 ```
 
-После этого в `build_assets/bgutil-server/server/build/main.js` должен существовать собранный сервер.
+После этого в `build_assets/bgutil-server/build/main.js` должен существовать собранный сервер — ровно этот путь ждут Dockerfile и код (`/opt/bgutil/build/main.js`). В `build_assets/xray/<архитектура>/` должен лежать ровно один `*.zip`: сборка это проверяет и заодно запускает `xray` и загружает `canvas` bgutil — чужая архитектура или несобранные модули дают отказ при сборке.
 
-> Версии Xray и bgutil должны совпадать с указанными в Dockerfile (`ARG XRAY_VERSION`, пин провайдера).
+> Версии Xray и bgutil должны совпадать с указанными в Dockerfile (комментарий над `COPY` xray, пин провайдера).
 
-Для x86-64-хостов используется `Xray-linux-64.zip` (см. `MANUAL_INSTALL_FEDORA44WS.md`).
+Для x86-64-хостов — `Xray-linux-64.zip` в `build_assets/xray/amd64/` (см. `MANUAL_INSTALL_FEDORA44WS.md`).
 
 ## Шаг 3. Структура каталогов
 
 ```bash
-mkdir -p auth db report vpn config history backup build_assets cache/yt-dlp
+mkdir -p auth db report vpn config history backup build_assets cache/yt-dlp cache/pip-user
 chmod 700 auth
 ```
 
-Назначение: `auth/` — секреты (700), `db/` — базы ссылок и телеметрия, `report/` — логи и отчёты, `vpn/` — пул серверов, `config/` — конфигурация, `history/` — архив скачанного YouTube, `cache/yt-dlp/` — persistent-кэш решателя JS-челленджей, `build_assets/` — поставляемые бинарники/артефакты.
+Назначение: `auth/` — секреты (700), `db/` — базы ссылок и телеметрия, `report/` — логи и отчёты, `vpn/` — пул серверов, `config/` — конфигурация, `history/` — архив скачанного YouTube, `cache/yt-dlp/` — persistent-кэш решателя JS-челленджей, `cache/pip-user/` — пакеты, которые контейнер ставит себе через `pip --user` (обновлённый yt-dlp живёт здесь между сессиями), `build_assets/` — поставляемые бинарники/артефакты.
 
 ## Шаг 4. Файл конфигурации config/config.yaml
 
@@ -72,7 +71,6 @@ CFG
 ```bash
 cat << 'ENV' > .env
 TZ=Europe/Moscow
-MAX_RUNTIME=21600
 LOG_MAX_SIZE=10m
 LOG_MAX_FILES=5
 MAX_RETRIES=5
@@ -113,7 +111,7 @@ ENV
 sudo docker build -t yadpylesos-slim -f Dockerfile.yadpylesos-slim .
 ```
 
-Сборка включает: Python 3.12-slim, Node.js 24 (через NodeSource), Xray-core и bgutil-провайдер из `build_assets/` (получены в Шаге 2), Python-зависимости из requirements.txt (yt-dlp, mutagen, curl_cffi, bgutil-плагин). apt-слои используют зеркало Debian — сборка не зависит от CDN, недоступных из части сетей.
+Сборка включает: Python 3.12-slim, Node.js 24 (через NodeSource), Xray-core и bgutil-провайдер из `build_assets/` (получены в Шаге 2), Python-зависимости из requirements.txt (yt-dlp, mutagen, curl_cffi, bgutil-плагин, tgcrypto). Внешние источники идут по двойным ссылкам: apt — зеркало Яндекса, при отказе `ftp.ru.debian.org`; pip — зеркало NJU, при отказе aliyun. Отказ основного источника виден в логе сборки строкой `>>>`. NodeSource остаётся без запасного зеркала: его доступность проверяется до установки, при отказе сборка честно падает за 30 секунд. В контекст сборки попадает только то, что разрешено в `.dockerignore` (артефакты и requirements.txt) — секреты в него не уходят.
 
 Проверка сборки:
 
