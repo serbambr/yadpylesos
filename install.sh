@@ -78,6 +78,12 @@ QUEUE_LIMIT=10000
 MULTITHREAD_SIZE_MB=100
 DOCKER_IMG=yadpylesos-slim
 DNS_SERVERS="8.8.8.8 1.1.1.1"
+
+# Датчик температуры CPU на хосте (том добавляется, только если файл есть; нет — в панели «Н/Д»)
+THERMAL_CPU_PATH="/sys/devices/virtual/thermal/thermal_zone0/temp"
+# Корни хоста, видимые менеджеру ссылок (./yadpylesos --batch: Tab по путям в поле «Папка»), через пробел, * — шаблон.
+# Монтируются только существующие и только чтение (ADR-0020)
+MANAGER_HOST_ROOTS="/share /volume* /mnt /media /run/media"
 ENV
     echo -e "${GREEN}Файл .env создан.${NC}"
 else
