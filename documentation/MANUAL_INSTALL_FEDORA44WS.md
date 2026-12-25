@@ -70,7 +70,7 @@ CFG
 ```bash
 ./install.sh   # создаст .env и структуру каталогов; сборку можно прервать/повторить отдельно
 ```
-Затем отредактируйте `.env` (минимум — `DNS_SERVERS`). Ручной шаблон — в `MANUAL_INSTALL.md` (Шаг 5). Все переменные валидируются при старте.
+Затем отредактируйте `.env` (минимум — `DNS_SERVERS`). Полный образец с таблицей настроек — в `MANUAL_INSTALL.md` (Шаг 5): шаблон установщика краткий, только обязательный минимум. Все переменные валидируются при старте.
 
 ## Шаг 6. Сборка образа
 
@@ -96,6 +96,8 @@ sudo ln -sf $(pwd)/yadpylesos.sh /usr/local/bin/yadpylesos
 
 *   **Яндекс:** OAuth-токен в `auth/.yad_token` + `./yadpylesos --auth-enable`; либо куки `auth/ya.ru.txt`.
 *   **YouTube (для 18+ и приватного):** куки из **инкогнито-вкладки** (плагин «Get cookies locally») → `auth/youtube.com.txt`, вкладку закрыть сразу после экспорта. Протокол и признаки протухания — в `USAGE.md`.
+*   **Telegram (каналы):** `auth/tg_api.json` с `api_id` и `api_hash`, затем `./yadpylesos --tg-login --vpn`. Протокол — в `USAGE.md`.
+*   **Google Drive:** ключ API в `auth/g_api_key` либо OAuth: `auth/g_client_id`, `auth/g_client_secret` и `./yadpylesos --g-login`. Протокол — в `USAGE.md`.
 *   Статус: `./yadpylesos --auth-status '<ссылка>'`.
 
 ## Шаг 9. VPN (необязательно)

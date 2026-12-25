@@ -3,7 +3,7 @@ import os
 import requests
 import yaml
 
-from yadpylesos import AUTH_DIR, Colors, logger
+from yadpylesos import AUTH_DIR, Colors, logger, mask_secrets
 
 
 class TelegramService:
@@ -39,12 +39,12 @@ class TelegramService:
             ("max retries exceeded", "[Сеть] Ошибка: Превышено количество попыток подключения. Нет связи с интернетом или API Яндекса."),
             ("readtimeout", "[Сеть] Ошибка: Превышено время ожидания ответа от сервера (Timeout)."),
             ("sslerror", "[Сеть] Ошибка SSL-сертификата. Возможно, требуется флаг --ssl-off."),
+            ("[ssl:", "[Сеть] Ошибка SSL при обмене с сервером: обрыв защищённого соединения или проверка сертификата не пройдена. Если повторяется — попробуйте флаг --ssl-off."),
+            ("ssleof", "[Сеть] Ошибка SSL при обмене с сервером: обрыв защищённого соединения или проверка сертификата не пройдена. Если повторяется — попробуйте флаг --ssl-off."),
             ("яндекс изменил api", "[API] Критическая ошибка: Изменилась структура ответа API Яндекса. Требуется обновление скрипта."),
-            ("port vpn (10809) not opened", "[VPN] Ошибка: Порт VPN не открылся. Неверный конфигурационный файл или нет рабочих серверов."),
-            ("xray process crashed", "[VPN] Ошибка: Процесс Xray упал и не смог восстановиться."),
             ("vpn tunnel test failed", "[VPN] Ошибка: Туннель поднялся, но тестовый запрос не прошел. Сервер недоступен."),
-            ("config file not found", "[Конфиг] Ошибка: Не найден файл config.yaml или tg_config.yaml."),
-            ("invalid link", "[Конфиг] Ошибка: Неверный формат ссылки Яндекс.Диска."),
+            ("vpn rotation failed", "[VPN] Ошибка: После бана не удалось сменить туннель — нет доступного сервера. Проверьте серверы командой --vpn-test и повторите запуск позже."),
+            ("config file not found", "[Google Drive] Ошибка: нет ни ключа API (файл auth/g_api_key), ни рабочего OAuth-токена (auth/g_token.json). Скачивание не начато."),
             ("mail.ru: поддержка в разработке", "[Mail.ru] Поддержка находится в разработке (долгосрочная перспектива)."),
             ("sign in to confirm your age", "[YouTube] Контент 18+: сессия не распознана. Нужны свежие куки залогиненного аккаунта (экспорт из инкогнито-вкладки)."),
             ("cookies are no longer valid", "[YouTube] Куки ротированы браузером. Требуется свежий экспорт (инкогнито-вкладка, немедленное закрытие)."),
@@ -100,7 +100,8 @@ class TelegramService:
         if not tg_config:
             print(f"{Colors.YELLOW}[ВНИМАНИЕ] Файл auth/tg_config.yaml не найден или некорректен. Уведомление в Telegram отменено.{Colors.NC}")
             return
-        message = self._format_telegram_message(is_success, error_msg)
+        # Исходящий текст покидает хост: секреты в причине сбоя маскируются тем же правилом, что в журнале
+        message = mask_secrets(self._format_telegram_message(is_success, error_msg))
         url = f"https://api.telegram.org/bot{tg_config['bot_token']}/sendMessage"
         payload = {'chat_id': tg_config['chat_id'], 'text': message}
 

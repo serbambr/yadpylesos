@@ -7,9 +7,15 @@ import time
 
 import requests
 import urllib3
+from requests.structures import CaseInsensitiveDict
 
 # Импорт общих компонентов из основного скрипта
 from yadpylesos import CONFIG, PROFILES, BaseCloudProvider, Colors, logger
+
+# Ротация User-Agent: текущий профиль узнаём по UA, который реально стоит в сессии;
+# ключи заголовков — объединение всех профилей (при уходе с Chrome снимаются его sec-ch-ua*).
+_PROFILE_BY_UA = {p['User-Agent']: int(n) for n, p in PROFILES.items()}
+_PROFILE_HEADER_KEYS = frozenset(k.lower() for p in PROFILES.values() for k in p)
 
 
 # ==========================================
@@ -137,9 +143,15 @@ class YandexAPIService(BaseCloudProvider):
     def _handle_api_429(self, resp, url, params):
         with self.app.stats_lock:
             self.app.stats['retries'] += 1
-        self.browser_choice = str(int(self.app.browser_choice) % 3 + 1)
-        self._rotate_user_agent()
-        self.app.log(f"[ВНИМАНИЕ] Смена User-Agent на {self.app.browser_choice} из-за 429.")
+        # Текущий профиль — по UA, который реально стоит в сессии: app.browser_choice может
+        # с ним разойтись («опыт» из БД грузится после создания сессий) или быть не числом.
+        ua = str(self.session_api.headers.get('User-Agent') or '')
+        current = _PROFILE_BY_UA.get(ua, 1)
+        self.browser_choice = str(current % len(PROFILES) + 1)
+        # app.browser_choice — тот же профиль: его читают «опыт» (save_global_state) и новый провайдер
+        self.app.browser_choice = self.browser_choice
+        self._rotate_user_agent(self.browser_choice)
+        self.app.log(f"[ВНИМАНИЕ] Смена User-Agent из-за 429: профиль {current} -> {self.browser_choice}.")
         self.current_api_pause = min(self.MAX_API_PAUSE, self.current_api_pause * 1.5)
         retry_after = resp.headers.get('Retry-After')
         wait_time = int(retry_after) + 10 if retry_after and retry_after.isdigit() else self.ban_wait_time
@@ -154,11 +166,15 @@ class YandexAPIService(BaseCloudProvider):
         self.app.stop_event.wait(timeout=wait_time)
         return 'continue'
 
-    def _rotate_user_agent(self):
+    def _rotate_user_agent(self, profile):
         """К-74: ротация на ОБОИХ сессиях (API и CDN — единый отпечаток клиента)"""
-        headers = PROFILES.get(self.app.browser_choice, PROFILES['1'])
-        self.session_api.headers.update(headers)
-        self.session_cdn.headers.update(headers)
+        headers = PROFILES.get(profile, PROFILES['1'])
+        for session in (self.session_api, self.session_cdn):
+            # Заголовки подменяются целиком: потоки скачивания читают их в это же время.
+            # Чужие ключи профиля снимаются (после Chrome не летят его sec-ch-ua* с Firefox).
+            merged = CaseInsensitiveDict((k, v) for k, v in session.headers.items() if k.lower() not in _PROFILE_HEADER_KEYS)
+            merged.update(headers)
+            session.headers = merged
 
     def _recover_after_bans(self):
         """Провал ротации/фаиловера: сохранение опыта через ПРОВАЙДЕР-контракт

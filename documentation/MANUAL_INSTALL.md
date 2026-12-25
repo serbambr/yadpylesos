@@ -49,7 +49,7 @@ mkdir -p auth db report vpn config history backup build_assets cache/yt-dlp cach
 chmod 700 auth
 ```
 
-Назначение: `auth/` — секреты (700), `db/` — базы ссылок и телеметрия, `report/` — логи и отчёты, `vpn/` — пул серверов, `config/` — конфигурация, `history/` — архив скачанного YouTube, `cache/yt-dlp/` — persistent-кэш решателя JS-челленджей, `cache/pip-user/` — пакеты, которые контейнер ставит себе через `pip --user` (обновлённый yt-dlp живёт здесь между сессиями), `build_assets/` — поставляемые бинарники/артефакты.
+Назначение: `auth/` — секреты (700), `db/` — базы ссылок и телеметрия, `report/` — логи и отчёты, `vpn/` — пул серверов, `config/` — конфигурация, `history/` — архив скачанного YouTube и Boosty, `cache/yt-dlp/` — persistent-кэш решателя JS-челленджей, `cache/pip-user/` — пакеты, которые контейнер ставит себе через `pip --user` (обновлённый yt-dlp живёт здесь между сессиями), `build_assets/` — поставляемые бинарники/артефакты.
 
 ## Шаг 4. Файл конфигурации config/config.yaml
 
@@ -64,6 +64,8 @@ paths:
   auth_dir: "/auth"
   vpn_dir: "/vpn"
 CFG
+
+Пути в файле — внутри контейнера: обёрточный скрипт подключает в них каталоги проекта (`db/` → `/db`, `report/` → `/report`, `auth/` → `/auth`, `vpn/` → `/vpn`, `config/` → `/config`, только чтение; папка приёма → `/download`). Неизвестный ключ в секции `paths` останавливает запуск — с перечислением допустимых.
 ```
 
 ## Шаг 5. Файл переменных окружения (.env)
@@ -71,39 +73,111 @@ CFG
 ```bash
 cat << 'ENV' > .env
 TZ=Europe/Moscow
+DNS_SERVERS="8.8.8.8 1.1.1.1"
+DOCKER_IMG=yadpylesos-slim
+THERMAL_CPU_PATH="/sys/devices/virtual/thermal/thermal_zone0/temp"
+
+# Журналы
 LOG_MAX_SIZE=10m
 LOG_MAX_FILES=5
-MAX_RETRIES=5
+LOG_RETENTION_DAYS=14
+
+# Скачивание
 CHUNK_SIZE_MB=10
-QUEUE_LIMIT=10000
 MULTITHREAD_SIZE_MB=100
-DOCKER_IMG=yadpylesos-slim
-DNS_SERVERS="8.8.8.8 1.1.1.1"
-THERMAL_CPU_PATH="/sys/devices/virtual/thermal/thermal_zone0/temp"
+MAX_RETRIES=5
+DOWNLOAD_ATTEMPTS=2
 BROWSER_CHOICE=1
-CACHE_TTL_DAYS=7
-XDG_CACHE_HOME=/cache-yt
-TRACE_INTERVAL=60
-STATUS_LOG_INTERVAL=300
 CACHE_SAVE_INTERVAL=300
-FAILED_REPORT_INTERVAL=1800
+STATUS_LOG_INTERVAL=300
+TRACE_INTERVAL=60
+
+# Антибан
+INITIAL_BAN_WAIT=30
+MAX_BAN_WAIT=300
+ANTIBAN_429_SERIES=5
+ANTIBAN_PAUSE_SEC=60
+ANTIBAN_PAUSES_LIMIT=3
+
+# Видео (yt-dlp)
+VIDEO_ENGINE_UPDATE_DAYS=1
+VIDEO_DOWNLOAD_TIMEOUT=300
+POT_START_TIMEOUT=60
+XDG_CACHE_HOME=/cache-yt
+
+# Кэш, базы, телеметрия
+CACHE_TTL_DAYS=7
 TELEMETRY_RETENTION_DAYS=30
 DB_STATS_LIMIT=10
+
+# Гомеостаз
 TEMP_CPU_HIGH=75
 TEMP_CPU_LOW=60
 LOAD_HIGH=4.0
 LOAD_LOW=2.0
 IO_LATENCY_THRESHOLD_MS=2000
-LOG_RETENTION_DAYS=14
-VIDEO_ENGINE_UPDATE_DAYS=1
-VIDEO_DOWNLOAD_TIMEOUT=300
-ANTIBAN_429_SERIES=5
-ANTIBAN_PAUSE_SEC=60
+
+# VPN, Telegram, Google Drive
 PROXY_PORT=10808
+VPN_SCAN_TIMEOUT=20
+VPN_ROTATE_AFTER=5
+TG_HISTORY_LIMIT=0
+TG_MSG_PAUSE_SEC=2
+GOOGLE_EXPORT_DOCS=1
 ENV
 ```
 
 Все переменные валидируются при старте: ошибка формата даёт человекочитаемое сообщение, а не traceback.
+
+Значения в образце — по умолчанию, кроме `LOG_MAX_SIZE=10m` и `DB_STATS_LIMIT=10` (в коде 5m и 20). В образец не включены три настройки таблицы: `DIRECT_LINKS_FILE`, `TAIL_LINES` и `CONTAINER_POLL_INTERVAL` — значения по умолчанию подходят. Таблица настроек — что читает код:
+
+| Переменная | По умолчанию | Что делает |
+|---|---|---|
+| `TZ` | Europe/Moscow | Часовой пояс контейнера |
+| `DNS_SERVERS` | нет — обязательна | Адреса DNS контейнера через пробел; без переменной обёртка останавливается до запуска контейнера |
+| `DOCKER_IMG` | yadpylesos-slim | Имя образа Docker |
+| `THERMAL_CPU_PATH` | /sys/devices/virtual/thermal/thermal_zone0/temp | Файл датчика температуры CPU хоста; подключается в контейнер только для чтения |
+| `LOG_MAX_SIZE` | приложение: 5m; обёртка: 10m | Одно имя — два журнала: приложение вращает журнал сессии в `report/`, обёртка задаёт лимит журнала контейнера (`docker logs`). Без строки каждый берёт своё значение. Число байтов или число с суффиксом `m`/`k` (примеры: 5m, 512k, 1048576) |
+| `LOG_MAX_FILES` | приложение: 5; обёртка: 3 | Сколько файлов журнала хранится при ротации: у приложения и у контейнера свои значения по умолчанию |
+| `LOG_RETENTION_DAYS` | 14 | Сколько дней хранятся журналы сессий в `report/` |
+| `CHUNK_SIZE_MB` | 10 | Размер блока данных при скачивании, МБ |
+| `MULTITHREAD_SIZE_MB` | 100 | Файл крупнее этого значения (МБ) качается несколькими потоками |
+| `MAX_RETRIES` | 5 | Повторов запроса к API Яндекса и повторов блока данных при сбое сети |
+| `DOWNLOAD_ATTEMPTS` | 2 | Попыток скачивания одного файла |
+| `BROWSER_CHOICE` | 1 | Начальный профиль браузера (User-Agent) сессии Яндекса, 1–3 |
+| `CACHE_SAVE_INTERVAL` | 300 | Период автоматического сохранения кэша дерева, с |
+| `STATUS_LOG_INTERVAL` | 300 | Период строки состояния в журнал, с |
+| `TRACE_INTERVAL` | 60 | Период панели `--trace-status`, с |
+| `XDG_CACHE_HOME` | — (оставляйте /cache-yt) | Каталог кэша yt-dlp внутри контейнера; наш код его не читает — оставляйте `/cache-yt`, туда подключён `cache/yt-dlp/` |
+| `INITIAL_BAN_WAIT` | 30 | Начальная пауза при бане API Яндекса, с |
+| `MAX_BAN_WAIT` | 300 | Потолок паузы при бане API Яндекса: каждая следующая вдвое дольше, но не дольше этого значения, с |
+| `ANTIBAN_429_SERIES` | 5 | Сколько ответов 429 подряд включают паузу антибана YouTube |
+| `ANTIBAN_PAUSE_SEC` | 60 | Длительность этой паузы, с |
+| `ANTIBAN_PAUSES_LIMIT` | 3 | Сколько пауз подряд без единого успеха между сериями выдерживает сессия, прежде чем остановиться |
+| `VIDEO_ENGINE_UPDATE_DAYS` | 1 | Как часто проверять обновление yt-dlp, дней; отрицательное значение отключает проверку |
+| `VIDEO_DOWNLOAD_TIMEOUT` | 300 | Сколько секунд yt-dlp может не печатать ничего, прежде чем запуск остановится как зависший; тихим фазам даётся втрое больше |
+| `POT_START_TIMEOUT` | 60 | Сколько секунд ждать готовности PO-провайдера (bgutil) после его запуска |
+| `CACHE_TTL_DAYS` | 7 | Срок жизни кэша дерева (Яндекс, Google Drive), дней |
+| `TELEMETRY_RETENTION_DAYS` | 30 | Срок хранения записей телеметрии, дней |
+| `DB_STATS_LIMIT` | 20 | Сколько последних сессий на провайдера показывает `--db-stats` |
+| `TEMP_CPU_HIGH` | 75 | Температура CPU, °C, выше которой потоки снижаются |
+| `TEMP_CPU_LOW` | 60 | Температура CPU, °C, ниже которой потоки возвращаются |
+| `LOAD_HIGH` | 4.0 | Load Average, выше которого потоки снижаются |
+| `LOAD_LOW` | 2.0 | Load Average, ниже которого потоки возвращаются |
+| `IO_LATENCY_THRESHOLD_MS` | 2000 | Задержка записи на диск, мс, выше которой потоки снижаются |
+| `PROXY_PORT` | 10808 | Порт SOCKS туннеля; HTTP-порт — следующий за ним |
+| `VPN_SCAN_TIMEOUT` | 20 | Сколько секунд ждать открытия порта туннеля после запуска сервера; не открылся — берётся следующий сервер |
+| `VPN_ROTATE_AFTER` | 5 | Сколько ответов 429 подряд от Яндекса выдерживает сессия, прежде чем сменить туннель: под туннелем — ротация сервера, без туннеля — подъём туннеля; сменить не удалось — остановка с сохранением кэша и состояния. Порог слежки за туннелем (5 неудачных проверок подряд, проверка раз в минуту) задан в коде числом и этой настройкой не меняется |
+| `TG_HISTORY_LIMIT` | 0 | Сколько сообщений канала обработать за запуск, от новых к старым; 0 — вся история |
+| `TG_MSG_PAUSE_SEC` | 2 | Пауза после сообщения Telegram, за которым обращались за медиа, с |
+| `GOOGLE_EXPORT_DOCS` | 1 | Выгружать Google Docs, Таблицы и Презентации файлами; `0`, `off` или `false` выключает |
+| `DIRECT_LINKS_FILE` | /config/direct_links.txt | Путь к списку прямых ссылок внутри контейнера |
+| `TAIL_LINES` | 50 | Сколько последних строк журнала контейнера показывать при запуске (обёртка) |
+| `CONTAINER_POLL_INTERVAL` | 10 | Период опроса состояния контейнера в `--batch-auto`, с (обёртка) |
+| `QUEUE_LIMIT` | 10000 — код не использует | Читается при старте, но очередь берётся из БД по одному файлу — значение не использует ни один модуль. В образце её нет; строка осталась в шаблоне `install.sh` |
+| `FAILED_REPORT_INTERVAL` | — | Никто не читает; в образце её нет |
+
+Последние две строки — про настройки, которые роли не играют: `QUEUE_LIMIT` читается при старте, но ни один модуль её значение не использует, а `FAILED_REPORT_INTERVAL` не читает никто.
 
 ## Шаг 6. Сборка Docker-образа
 
@@ -141,6 +215,22 @@ ln -s yadpylesos.sh yadpylesos
 5. Проверка: `./yadpylesos --auth-status '<youtube-ссылка>'`.
 
 Дальше файл куки самообслуживается (yt-dlp обновляет его). Признак протухания — Telegram-уведомление «Куки ротированы» или недоступность 18+ → повторить экспорт.
+
+### Telegram (для скачивания каналов)
+
+1. Получите `api_id` и `api_hash` на my.telegram.org.
+2. Создайте `auth/tg_api.json`:
+   ```json
+   {"api_id": 123456, "api_hash": "ВАШ_API_HASH"}
+   ```
+3. Войдите: `./yadpylesos --tg-login --vpn` — номер телефона, код из Telegram, при необходимости пароль 2FA. Сессия — `auth/tg_session.session`.
+4. Проверка: `./yadpylesos --auth-status 't.me/<канал>'`.
+
+### Google Drive (ключ API или OAuth)
+
+1. **Ключ API:** положите ключ в файл `auth/g_api_key` — годится для публичных папок и файлов.
+2. **OAuth:** положите в `auth/` файлы `g_client_id` и `g_client_secret`, затем `./yadpylesos --g-login` — откройте напечатанную ссылку, разрешите доступ и вставьте код из адресной строки; токен — `auth/g_token.json`. OAuth приоритетнее ключа.
+3. Проверка: `./yadpylesos --auth-status '<ссылка Google Drive>'`.
 
 ## Шаг 9. VPN (необязательно)
 

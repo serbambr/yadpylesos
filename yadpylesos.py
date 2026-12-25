@@ -1,7 +1,7 @@
 # ==========================================
 # Проект: Я.Д-Пылесос / YA.D-Pylesos
 # Скрипт: yadpylesos.py (ядро-оркестратор)
-# Версия: 15.5
+# Версия: 15.6
 # ==========================================
 
 import argparse
@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import unicodedata
 from collections import deque
 from datetime import datetime
@@ -31,20 +32,65 @@ from logging.handlers import RotatingFileHandler
 import requests
 import yaml
 
+# Двойной импорт: контейнер запускает этот файл как скрипт (python3 /app/yadpylesos.py), то есть
+# модуль называется __main__. Когда провайдер делает `from yadpylesos import ...`, Python не находит
+# модуль с таким именем и исполняет файл ещё раз: второй CONFIG, вторые классы (isinstance по ним
+# ломается), лишнее предупреждение о config.yaml в журнале. Имя yadpylesos указывает на уже
+# исполненный модуль — повторного исполнения нет. При обычном import yadpylesos строка молчит.
+if __name__ == '__main__':
+    sys.modules['yadpylesos'] = sys.modules['__main__']
+
 
 # --- ЗАГРУЗКА КОНФИГУРАЦИИ ---
+# Логгер объявлен здесь, а не ниже по файлу: config.yaml читается на импорте,
+# и предупреждение о нём пишется до настройки логгера.
+logger = logging.getLogger("YaD-Pylesos")
+# config.yaml не разобран: текст печатается сразу и хранится здесь,
+# чтобы попасть в журнал сессии (конец _init_logging).
+CONFIG_WARNING = ''
+
+def _refuse_unknown_paths(paths, known):
+    """§5: неизвестный ключ в секции paths — отказ на старте, а не молчаливое игнорирование.
+    Раньше такая строка уходила в конфиг незаметно, а путь оставался стандартным: опечатка
+    в имени ключа (db_di, download-dir) выглядела как «конфиг не работает»."""
+    unknown = sorted(str(key) for key in paths if key not in known)
+    if not unknown:
+        return
+    label = "неизвестный ключ" if len(unknown) == 1 else "неизвестные ключи"
+    raise SystemExit(f"[КРИТИЧНО] config.yaml, секция paths: {label} — "
+                     + ", ".join(f"'{key}'" for key in unknown)
+                     + ". Допустимы: " + ", ".join(known)
+                     + ". Исправьте config/config.yaml.")
+
+
 def load_app_config():
     default_config = {'db_dir': '/db', 'report_dir': '/report', 'download_dir': '/download', 'auth_dir': '/auth', 'vpn_dir': '/vpn'}
     try:
         with open('/config/config.yaml', 'r', encoding='utf-8') as f:
             file_cfg = yaml.safe_load(f)
-            if file_cfg and 'paths' in file_cfg:
-                default_config.update(file_cfg['paths'])
+        if file_cfg is None:
+            return default_config  # пустой файл — легитимно
+        if not isinstance(file_cfg, dict):
+            raise ValueError(f"ожидался словарь с секцией paths, получено: {file_cfg!r}")
+        paths = file_cfg.get('paths', {})
+        if not isinstance(paths, dict):
+            raise ValueError(f"секция paths — не словарь: {paths!r}")
+        _refuse_unknown_paths(paths, default_config)
+        for key, value in paths.items():
+            # Известный путь — только непустая строка: иначе сессия падала бы позже, на первом использовании пути
+            if not (isinstance(value, str) and value.strip()):
+                raise ValueError(f"путь {key} — не непустая строка: {value!r}")
+        default_config.update(paths)
     except FileNotFoundError:
         pass  # свежая установка/модуль вне контейнера - легитимно
-    except yaml.YAMLError as e:
-        # К-23: сломанный конфиг не глотается молча
-        logger.warning(f"[ВНИМАНИЕ] config.yaml не разобран ({e}); пути = дефолтные: {default_config}")
+    except (OSError, yaml.YAMLError, ValueError, TypeError) as e:
+        global CONFIG_WARNING
+        # К-23: сломанный или нечитаемый конфиг не глотается молча — пути остаются дефолтные
+        CONFIG_WARNING = f"[ВНИМАНИЕ] config.yaml не разобран ({' '.join(str(e).split())}); пути = дефолтные: {default_config}"
+        if logger.hasHandlers():
+            logger.warning(CONFIG_WARNING)  # логгер уже настроен (модуль импортирован в работающем процессе)
+        else:
+            print(CONFIG_WARNING, flush=True)  # журнал ещё не открыт — запись добавит _init_logging
     return default_config
 
 def _int_env(name, default):
@@ -74,12 +120,13 @@ CONFIG = {
     "CACHE_SAVE_INTERVAL": _int_env('CACHE_SAVE_INTERVAL', 300),
     "STATUS_LOG_INTERVAL": _int_env('STATUS_LOG_INTERVAL', 300),
     "CHUNK_SIZE": _int_env('CHUNK_SIZE_MB', 10) * 1024 * 1024, "API_TIMEOUT": (10, 30), "CDN_TIMEOUT": (15, 60),
-    "MAX_RETRIES": _int_env('MAX_RETRIES', 5), "DOWNLOAD_ATTEMPTS": _int_env('DOWNLOAD_ATTEMPTS', 2), "MAX_BAN_WAIT": 300, "INITIAL_BAN_WAIT": 30,
+    "MAX_RETRIES": _int_env('MAX_RETRIES', 5), "DOWNLOAD_ATTEMPTS": _int_env('DOWNLOAD_ATTEMPTS', 2), "MAX_BAN_WAIT": _int_env('MAX_BAN_WAIT', 300), "INITIAL_BAN_WAIT": _int_env('INITIAL_BAN_WAIT', 30),
     "MAX_LOG_SIZE": _log_size_bytes,
     "MAX_LOG_FILES": _int_env('LOG_MAX_FILES', 5),
     "PART_EXT": ".part", "QUEUE_LIMIT": _int_env('QUEUE_LIMIT', 10000),
     "TRACE_INTERVAL": _int_env('TRACE_INTERVAL', 60),
     "VIDEO_DOWNLOAD_TIMEOUT": _int_env('VIDEO_DOWNLOAD_TIMEOUT', 300),
+    "POT_START_TIMEOUT": _int_env('POT_START_TIMEOUT', 60),
     "MULTITHREAD_SIZE_MB": _int_env('MULTITHREAD_SIZE_MB', 100),
     "TELEMETRY_RETENTION_DAYS": _int_env('TELEMETRY_RETENTION_DAYS', 30),
     "TEMP_CPU_HIGH": _int_env('TEMP_CPU_HIGH', 75),
@@ -91,9 +138,12 @@ CONFIG = {
     "VIDEO_ENGINE_UPDATE_DAYS": _int_env('VIDEO_ENGINE_UPDATE_DAYS', 1),
     "CACHE_TTL_DAYS": _int_env('CACHE_TTL_DAYS', 7),
     "DB_STATS_LIMIT": _int_env('DB_STATS_LIMIT', 20),
+    "TG_HISTORY_LIMIT": _int_env('TG_HISTORY_LIMIT', 0), "TG_MSG_PAUSE_SEC": _int_env('TG_MSG_PAUSE_SEC', 2),
     "ANTIBAN_429_SERIES": _int_env('ANTIBAN_429_SERIES', 5),
     "ANTIBAN_PAUSE_SEC": _int_env('ANTIBAN_PAUSE_SEC', 60),
+    "ANTIBAN_PAUSES_LIMIT": _int_env('ANTIBAN_PAUSES_LIMIT', 3),
     "DIRECT_LINKS_FILE": os.environ.get('DIRECT_LINKS_FILE', '/config/direct_links.txt'),
+    "GOOGLE_EXPORT_DOCS": str(os.environ.get('GOOGLE_EXPORT_DOCS', '1')).strip() not in ('0', 'off', 'false'),
 }
 
 DB_DIR = APP_CONFIG['db_dir']
@@ -141,6 +191,18 @@ PROFILES = {
 }
 
 _SECRET_RE = re.compile(r'(token|access_token|oauth_token|client_secret)=[^\s&]+')
+# Секреты в другом синтаксисе: ключ Google API в URL запроса (key=…, от 20 символов — SQL-«key=?»
+# не задевает) и токен бота в пути Telegram (/bot<токен>/…). Оба попадают в журнал текстом
+# сетевых ошибок SDK и requests
+_GD_KEY_RE = re.compile(r'\bkey=[A-Za-z0-9_-]{20,}')
+_BOT_TOKEN_RE = re.compile(r'(?<=/bot)\d+:[A-Za-z0-9_-]{10,}')
+
+def mask_secrets(text):
+    """К-25б: маскировка секретов в любом тексте. Одно правило для журнала (SecretFilter)
+    и для исходящих уведомлений Telegram (tgservice): наружу уходит то же, что пишется в журнал."""
+    text = _SECRET_RE.sub(r'\1=[СЕКРЕТ]', text)
+    text = _GD_KEY_RE.sub('key=[СЕКРЕТ]', text)
+    return _BOT_TOKEN_RE.sub('[СЕКРЕТ]', text)
 
 # №125.П8: единый предикат Яндекс-ссылки: disk.yandex.<любой домен> + yadi.sk + yandex.<домен>/i/
 # (пользователь писал ссылку disk.yandex.ru; точечные подстроки ломаются на yadi.sk и иных TLD)
@@ -149,10 +211,10 @@ _YANDEX_LINK_RE = re.compile(r'(?:^|/)(?:disk\.yandex\.[a-z]+|yadi\.sk)(?:/|$)|y
 class SecretFilter(logging.Filter):
     """К-25б: маскировка секретов в msg И в args ( %-форматирование)"""
     def filter(self, record):
-        record.msg = _SECRET_RE.sub(r'\1=[СЕКРЕТ]', str(record.msg))
+        record.msg = mask_secrets(str(record.msg))
         if record.args:
             record.args = tuple(
-                _SECRET_RE.sub(r'\1=[СЕКРЕТ]', a) if isinstance(a, str) else a
+                mask_secrets(a) if isinstance(a, str) else a
                 for a in record.args)
         return True
 
@@ -166,8 +228,6 @@ class AnsiStripFilter(logging.Filter):
     def filter(self, record):
         record.msg = _ANSI_RE.sub('', str(record.msg))
         return True
-
-logger = logging.getLogger("YaD-Pylesos")
 
 class BaseCloudProvider:
     """Базовый абстрактный класс для облачных провайдеров"""
@@ -824,7 +884,7 @@ class ScannerAgent:
             self.app.db.conn.commit()  # type: ignore[union-attr]
         return items, False
 
-    def refresh_tree_cache(self, public_key, dest="/download"):
+    def refresh_tree_cache(self, public_key, dest=DOWNLOAD_DIR):
         self.app.set_status("[СТАТУС] Запрос списка файлов и папок у API Яндекс")
         queue = deque([(public_key, "", dest)])
         api_url = "https://cloud-api.yandex.net/v1/disk/public/resources"
@@ -846,7 +906,7 @@ class ScannerAgent:
         self.app.log("[INFO] Принудительное обновление кэша завершено.")
         return True
 
-    def phase_1_and_2_build_queue(self, public_key, dest="/download"):
+    def phase_1_and_2_build_queue(self, public_key, dest=DOWNLOAD_DIR):
         self.app.log("=== СТУПЕНЬ 1: Загрузка кэша дерева ===")
         self.app.api.load_cache(self.app)
         if self.app.refresh_cache:
@@ -1273,6 +1333,8 @@ class DownloadEngine:
             return True
         except Exception as e:  # noqa: BLE001
             self.app.log(f"[КРИТИЧНО] Поток скачивания упал с ошибкой: {e}", show_progress=True)
+            # §9: стек упавшего потока — в журнал (Future.result() поднимает исходное исключение)
+            logger.error(traceback.format_exc().rstrip())
             with self.app.stats_lock:
                 self.app.stats['errors'] += 1
                 self.consecutive_failures += 1
@@ -1520,7 +1582,7 @@ class YadpylesosMain:
         parser.add_argument('--move-extra-path', default='', help="Перенос локальных файлов, удаленных с Яндекса, в указанную папку")
         parser.add_argument('--drop-failed', action='store_true', help="№105: удалить все failed-записи из БД перед прогоном (ручной сброс)")
         parser.add_argument('--build-queue', action='store_true', help="Создать список для скачивания без скачивания")
-        parser.add_argument('--host-dest', default='/download', help="Локальный путь для сохранения файлов (внутри контейнера)")
+        parser.add_argument('--host-dest', default=DOWNLOAD_DIR, help="Локальный путь для сохранения файлов (внутри контейнера)")
         parser.add_argument('--docker-img', default='', help="№116: имя docker-образа — в первый блок лога")
         parser.add_argument('--num-threads', type=int, default=1, help="Количество потоков для скачивания одного файла")
         parser.add_argument('--quantity-files', type=int, default=1, help="Количество одновременных файлов для скачивания")
@@ -1570,8 +1632,8 @@ class YadpylesosMain:
         self.auth_status_msg = "Анонимный"
         self.auth_details_msg = ""
         self.yad_token = ''
-        if os.path.exists('/auth/.auth_enabled'):
-            token_file_path = '/auth/.yad_token'
+        if os.path.exists(os.path.join(AUTH_DIR, '.auth_enabled')):
+            token_file_path = os.path.join(AUTH_DIR, '.yad_token')
             if os.path.exists(token_file_path):
                 try:
                     with open(token_file_path, 'r', encoding='utf-8') as f: self.yad_token = f.read().strip()
@@ -1579,7 +1641,7 @@ class YadpylesosMain:
         else:
             self.auth_status_msg = "Анонимный (отключено через --auth-disable)"
 
-        self.cookie_file = "/auth/ya.ru.txt"
+        self.cookie_file = os.path.join(AUTH_DIR, "ya.ru.txt")
         self._auth_check_cancelled = False
 
         self.stats = {'skipped': 0, 'downloaded': 0, 'errors': 0, 'transfer_errors': 0, 'retries': 0, 'files_seen': 0, 'dirs_seen': 0, 'downloaded_bytes': 0, 'zero_byte_created': 0, 'zero_byte_deleted': 0, 'moved_extra': 0, 'orphan_total': 0, 'api_time': 0.0, 'sleep_time': 0.0, 'cdn_time': 0.0, 'downloading': 0, 'queued_bytes': 0, 'in_progress_bytes': 0, 'io_latency_ms': 0.0, 'api_req_count': 0, 'peak_cpu_temp': 0.0, 'peak_load_avg': 0.0, 'peak_io_latency_ms': 0.0, 'current_file_total': 0, 'current_file_downloaded': 0, 'queued_missing': 0, 'queued_size_mismatch': 0, 'orphans_out_of_scope': 0}
@@ -1600,6 +1662,7 @@ class YadpylesosMain:
         self.in_download_phase = False  # №114: флаг фазы для индикатора
         self.homeostasis_off = self.args.homeostasis_off
         self.is_google_provider = False
+        self.telemetry_provider = 'unknown'  # метка сессии в telemetry.db — ставит фабрика _resolve_provider
         self.simulate_ban = self.args.simulate_ban
         self.last_direct_summary = ''
         self.original_num_threads = self.num_threads
@@ -1632,6 +1695,9 @@ class YadpylesosMain:
             fh.addFilter(SecretFilter())
             fh.addFilter(AnsiStripFilter())  # №125.П6
             logger.addHandler(fh)
+
+        if CONFIG_WARNING:  # config.yaml не разобран на импорте — фиксация в журнале сессии
+            logger.warning(CONFIG_WARNING)
 
     def _validate_int_args(self):
         """№125-R3: числовые аргументы — валидация до старта (Zero Trust к вводу)."""
@@ -1668,18 +1734,29 @@ class YadpylesosMain:
             channel = self.link.rstrip('/').split('t.me/')[-1].lstrip('@')
             self.link = f'tg:@{channel}'
             from apitelegram import TelegramArchiveProvider
+            # Метка сессии для телеметрии (telemetry_provider) ставится здесь, где провайдер
+            # известен точно: телеметрия брала её по флагам ядра и подписывала Telegram как yandex
+            self.telemetry_provider = 'telegram'
             return TelegramArchiveProvider(self), False
         if self.link == 'direct_links':
             from apidirect import DirectAPIService
             return DirectAPIService(self), False
         if _YANDEX_LINK_RE.search(self.link):  # №125.П8
             from apicloudyandex import YandexAPIService
+            self.telemetry_provider = 'yandex'
             return YandexAPIService(self), False
         if "drive.google.com" in self.link or "docs.google.com" in self.link:
             from apicloudegoogle import GoogleDriveAPIService
             self.is_google_provider = True
+            self.telemetry_provider = 'google'
             return GoogleDriveAPIService(self), False
+        if 'cloud.mail.ru' in self.link:
+            # Заглушка Mail.ru: метка 'mailru' — своя строка в телеметрии; отказ на старте — в process_all
+            from apicloudmail import MailAPIService
+            self.telemetry_provider = 'mailru'
+            return MailAPIService(self), False
         from apivideo import VideoAPIService
+        self.telemetry_provider = 'video'
         return VideoAPIService(self), True
 
     def _is_service_mode(self):
@@ -1844,7 +1921,7 @@ class YadpylesosMain:
 
     def _get_disk_info(self):
         try:
-            stat = os.statvfs("/download")
+            stat = os.statvfs(DOWNLOAD_DIR)
             free_bytes = stat.f_bavail * stat.f_frsize
             free_pct = (stat.f_bavail / stat.f_blocks) * 100 if stat.f_blocks > 0 else 0
             free_str = self.human_readable_size(free_bytes)
@@ -1920,10 +1997,13 @@ class YadpylesosMain:
             logger.warning("[ВНИМАНИЕ] Обновление yt-dlp не выполнено. Попробуем при следующем запуске.")
 
     def _start_pot_provider(self):
-        """Поднимает bgutil PO-провайдер (Node, порт 4416) и прогревает BotGuard-сессию"""
+        """Поднимает bgutil PO-провайдер (Node, порт 4416) и ждёт порт в рамках бюджета
+        POT_START_TIMEOUT (сек, .env; по умолчанию 60 — раньше было жёстко 15). Процесс упал —
+        ожидание прекращается сразу, не дожидаясь конца бюджета."""
         import socket
+        pot_log = os.path.join(REPORT_DIR, 'bgutil_provider.log')
         try:
-            self._pot_log = open(os.path.join(REPORT_DIR, 'bgutil_provider.log'), 'a', encoding='utf-8')
+            self._pot_log = open(pot_log, 'a', encoding='utf-8')
             provider = subprocess.Popen(
                 ['node', '/opt/bgutil/build/main.js'],
                 stdout=self._pot_log, stderr=subprocess.STDOUT,
@@ -1933,16 +2013,27 @@ class YadpylesosMain:
             logger.warning(f"[ВНИМАНИЕ] PO-провайдер не запущен: {e}")
             self._pot_provider_process = None  # type: ignore[assignment]
             return
-        for _ in range(15):
+        budget = CONFIG["POT_START_TIMEOUT"]
+        deadline = time.monotonic() + budget
+        while True:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(1)
                 if s.connect_ex(('127.0.0.1', 4416)) == 0:
-                    break
-            time.sleep(1)
-        else:
-            logger.warning("[ВНИМАНИЕ] PO-провайдер не открыл порт за 15 сек. Сессия продолжится без PO-токена.")
-            return
-        logger.info("[ИНФО] PO-провайдер активен (bgutil, :4416).")
+                    logger.info(f"[ИНФО] PO-провайдер активен (bgutil, :4416), бюджет запуска {budget} с.")
+                    return
+            if provider.poll() is not None:
+                logger.warning(f"[ВНИМАНИЕ] PO-провайдер завершился при запуске (код {provider.returncode}). "
+                               f"Журнал: {pot_log}. Сессия продолжится без PO-токена.")
+                self._pot_provider_process = None  # type: ignore[assignment]
+                return
+            if time.monotonic() >= deadline:
+                logger.warning(f"[ВНИМАНИЕ] PO-провайдер не открыл порт за {budget} с. "
+                               f"Журнал: {pot_log}. Сессия продолжится без PO-токена.")
+                return
+            # Ожидание прерывается сигналом остановки: docker stop не ждёт остаток бюджета
+            if self.stop_event.wait(0.5):
+                logger.warning("[ВНИМАНИЕ] Остановка по сигналу: ожидание PO-провайдера прервано.")
+                return
 
     def _pypi_reachable(self):
         try:
@@ -1982,7 +2073,7 @@ class YadpylesosMain:
         self._cleanup_old_logs()
         inodes_ok = "иноды не проверялись"
         try:
-            statvfs = os.statvfs("/download")
+            statvfs = os.statvfs(DOWNLOAD_DIR)
             if statvfs.f_favail < 1000:
                 print(f"{Colors.RED}[КРИТИЧНО] Недостаточно инодов: {statvfs.f_favail}{Colors.NC}")
                 raise SystemExit(1)
@@ -1999,7 +2090,7 @@ class YadpylesosMain:
 
     def detect_disk_type(self):
         try:
-            stat = os.stat("/download")
+            stat = os.stat(DOWNLOAD_DIR)
             dev = f"{os.major(stat.st_dev)}:{os.minor(stat.st_dev)}"
             with open(f"/sys/dev/block/{dev}/queue/rotational", "r") as f:
                 rotational = f.read().strip()
@@ -2010,7 +2101,7 @@ class YadpylesosMain:
 
     def _check_disk_space_and_inodes(self):
         try:
-            statvfs = os.statvfs("/download")
+            statvfs = os.statvfs(DOWNLOAD_DIR)
             free_space = statvfs.f_bavail * statvfs.f_frsize
             free_inodes = statvfs.f_favail
         except OSError as e:
@@ -2133,8 +2224,17 @@ class YadpylesosMain:
             c = conn.cursor()  # type: ignore[union-attr]
             c.execute("PRAGMA busy_timeout = 5000")
             print(f"\nБД: {os.path.basename(db_path)} (по {limit} последних сессий на провайдера)")
-            self._print_provider_sessions(c, 'yandex', limit)
-            self._print_provider_sessions(c, 'video', limit)
+            # Провайдеры — из самой БД: в списке были зашиты только Яндекс и видео,
+            # сессии Google и Telegram в вывод не попадали
+            try:
+                c.execute("SELECT DISTINCT provider FROM api_sessions ORDER BY provider")
+                providers = [row[0] for row in c.fetchall()]
+            except sqlite3.OperationalError:
+                providers = []  # таблицы нет — об этом скажет строка ниже
+            if not providers:
+                print("  Записей пока нет.")
+            for provider in providers:
+                self._print_provider_sessions(c, provider, limit)
             try:
                 c2 = conn.cursor()  # type: ignore[union-attr]
                 c2.execute("SELECT event, count(*) FROM video_events GROUP BY event ORDER BY 2 DESC")
@@ -2182,10 +2282,10 @@ class YadpylesosMain:
     def _log_devices_mode(self):
         """№116: устройства /download и карантина + ожидаемый режим переноса."""
         try:
-            dest_dev = os.stat('/download').st_dev
+            dest_dev = os.stat(DOWNLOAD_DIR).st_dev
             q_dev = os.stat(self.move_extra_path).st_dev if self.move_extra_path else dest_dev
             mode = "rename (одна ФС, мгновенно)" if dest_dev == q_dev else "copy (разные ФС, медленно)"
-            logger.info(f"[ПУСК] Устройства: /download dev={dest_dev}, карантин dev={q_dev} → перенос: {mode}")
+            logger.info(f"[ПУСК] Устройства: {DOWNLOAD_DIR} dev={dest_dev}, карантин dev={q_dev} → перенос: {mode}")
         except OSError as e:
             logger.warning(f"[ПУСК] Устройства не определены: {e}")
 
@@ -2279,7 +2379,7 @@ class YadpylesosMain:
 
     def _handle_full_audit(self):
         print("=== ПРОВЕРКА АВТОРИЗАЦИИ (Полный аудит) ===")
-        is_auth_enabled = os.path.exists('/auth/.auth_enabled')
+        is_auth_enabled = os.path.exists(os.path.join(AUTH_DIR, '.auth_enabled'))
         print(f"Режим OAuth 2.0 для Яндекс {'активен' if is_auth_enabled else 'не активен'}.")
 
         print("\n--- Яндекс ---")
@@ -2303,7 +2403,7 @@ class YadpylesosMain:
         tg_count = self._print_telegram_auth_status()
 
         print("\n--- Итог ---")
-        total_found = (1 if os.path.exists('/auth/.yad_token') else 0) + \
+        total_found = (1 if os.path.exists(os.path.join(AUTH_DIR, '.yad_token')) else 0) + \
                       (1 if os.path.exists(self.cookie_file) else 0) + \
                       len(video_cookies) + tg_count
         print(f"Найдено файлов: {total_found}.")
@@ -2311,7 +2411,10 @@ class YadpylesosMain:
     def _print_telegram_auth_status(self):
         print("\n--- Telegram ---")
         found = 0
-        if os.path.exists(os.path.join(AUTH_DIR, 'tg_session.session')):
+        # Путь сессии — из провайдера (SESSION_FILE): тот же файл проверяют process_archive и телеметрия.
+        # Импорт здесь, а не в шапке: ядро импортирует apitelegram (и pyrogram) только для Telegram-режимов
+        from apitelegram import TelegramArchiveProvider
+        if os.path.exists(TelegramArchiveProvider.SESSION_FILE):
             found += 1
             print("[+] Telegram (session): Найдена. Логин выполнен.")
         else:
@@ -2329,7 +2432,7 @@ class YadpylesosMain:
         return found
 
     def _print_yandex_auth_status(self):
-        if os.path.exists('/auth/.yad_token'):
+        if os.path.exists(os.path.join(AUTH_DIR, '.yad_token')):
             self._print_token_status()
         else:
             print("[-] Яндекс (Токен): Не найден.")
@@ -2339,7 +2442,7 @@ class YadpylesosMain:
             print("[-] Яндекс (cookies): Не найдены.")
 
     def _print_token_status(self):
-        token_path = '/auth/.yad_token'
+        token_path = os.path.join(AUTH_DIR, '.yad_token')
         if not os.path.exists(token_path):
             print("\nOAuth Токен: Не найден.")
             return
@@ -2424,11 +2527,18 @@ class YadpylesosMain:
         self._finalize_process_all(public_key)
         return ok and not self.disk_full_abort
 
-    def process_all(self, public_key, dest="/download"):
+    def process_all(self, public_key, dest=DOWNLOAD_DIR):
         self._log_run_parameters()  # №116: параметры запуска — первый блок лога
         self._cleanup_old_logs()
 
         self.handle_cli_modes()
+
+        # Провайдер-заглушка (Mail.ru): отказ на старте (этап 12, §1). Причина — в журнале, при --notify-tg
+        # и в Telegram (переводит TelegramService, ключ — текст причины), код выхода 1
+        unsupported = getattr(self.api, 'UNSUPPORTED', None)
+        if unsupported:
+            logger.critical(f"[КРИТИЧНО] {self.tg._translate_error(unsupported)}")
+            raise SystemExit(unsupported)
 
         if self.md5_target:
             self.db.init_db()
@@ -2619,11 +2729,32 @@ class YadpylesosMain:
             return exit_code, msg
         return exit_code, ""
 
+    def _log_failure(self, e):
+        """§9: сбой — причина (критической строкой) и стек (следующей строкой) в журнал и консоль.
+        Возвращает исходный текст причины: его переведёт TelegramService — один раз, при отправке.
+        Перевод и здесь, и в tgservice давал «Неперехваченная ошибка: Неперехваченная ошибка: …»."""
+        raw = str(e) or repr(e)
+        translated_err = self.tg._translate_error(raw)
+        # Стек — строкой, а не через exc_info: SecretFilter маскирует секреты в тексте
+        # сообщения, а в traceback, приложенном через exc_info, — нет.
+        logger.critical(f"[КРИТИЧНО] {translated_err}")
+        logger.error(traceback.format_exc().rstrip())
+        return raw
+
     def run(self):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, self.signal_handler)
 
-        self._run_service_modes()
+        # Сервисный режим завершается через SystemExit — он проходит мимо except Exception дальше,
+        # как и раньше: без финализации (строки телеметрии и уведомления у сервисных режимов нет).
+        try:
+            self._run_service_modes()
+        except Exception as e:  # noqa: BLE001
+            # Сбой сервисного режима (--tg-login без tg_api.json, --g-login, --manage, --vpn-test):
+            # раньше стек улетал в stderr мимо журнала. Финализация как у сбоя сессии, но строки
+            # в телеметрии нет — сервисный режим сессией не является.
+            self.telemetry = None
+            self._finalize_execution(1, self._log_failure(e))
 
         exit_code = 1
         critical_error = ""
@@ -2641,9 +2772,7 @@ class YadpylesosMain:
             self._finalize_process_all(self.link)
             exit_code, critical_error = self._exit_code_from_system_exit(e)
         except Exception as e:  # noqa: BLE001
-            translated_err = self.tg._translate_error(str(e))
-            logger.critical(f"[КРИТИЧНО] {translated_err}")
-            critical_error = translated_err
+            critical_error = self._log_failure(e)
         finally:
             self._finalize_execution(exit_code, critical_error)
 
@@ -2714,5 +2843,14 @@ class YadpylesosMain:
             tracemalloc.stop()
 
 if __name__ == "__main__":
-    app = YadpylesosMain()
+    try:
+        app = YadpylesosMain()
+    except Exception as e:  # noqa: BLE001
+        # §9: сбой в конструкторе (до run(), где тот же приём в except Exception) — причина и стек
+        # в журнал и консоль, код 1. Штатные отказы на старте идут через SystemExit и проходят мимо.
+        # Уведомление в Telegram отсюда невозможно: отправитель (self.tg) создаётся в конструкторе.
+        # Маскировка явная: до _init_logging у логгера нет хендлеров с SecretFilter.
+        logger.critical(f"[КРИТИЧНО] Сбой при инициализации сессии: {mask_secrets(' '.join(str(e).split()))}")
+        logger.error(mask_secrets(traceback.format_exc().rstrip()))
+        sys.exit(1)
     app.run()

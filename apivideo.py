@@ -8,7 +8,7 @@ import threading
 import time
 from urllib.parse import urlparse
 
-from yadpylesos import CONFIG, BaseCloudProvider, logger
+from yadpylesos import AUTH_DIR, CONFIG, BaseCloudProvider, logger
 
 
 class VideoAPIService(BaseCloudProvider):
@@ -30,9 +30,11 @@ class VideoAPIService(BaseCloudProvider):
         self.video_attempts = 0
         self.video_skipped = 0
         self.video_bans = 0
+        self.video_avg_ms = 0  # среднее на попытку, мс; строку сессии пишет telemetry в конце сессии
         self.extraction_started_at = None
         self.antiban_series_count = 0
         self.antiban_successes_since_pause = 0
+        self.antiban_pauses_without_success = 0
         self.antiban_tg_notified = False
         self.antiban_abort = False
         self.silence_grace = False
@@ -42,7 +44,7 @@ class VideoAPIService(BaseCloudProvider):
         self.current_api_pause = 4.0
 
         domain = self._get_domain(app.link)
-        cookie_file = f'/auth/{domain}.txt'
+        cookie_file = os.path.join(AUTH_DIR, f'{domain}.txt')
         if os.path.exists(cookie_file):
             app.auth_status_msg = f"Cookies для {domain} найдены"
         else:
@@ -104,7 +106,7 @@ class VideoAPIService(BaseCloudProvider):
         else:
             logger.warning("[ВНИМАНИЕ] Режим --force: история игнорируется. Существующие файлы не перезаписываются — докачается только отсутствующее.")
 
-        cookie_file = f'/auth/{domain}.txt'
+        cookie_file = os.path.join(AUTH_DIR, f'{domain}.txt')
         if not os.path.exists(cookie_file):
             logger.info("[INFO] Куки не найдены. Скачивание анонимное.")
         else:
@@ -127,7 +129,7 @@ class VideoAPIService(BaseCloudProvider):
 
     def check_auth_status(self, link):
         domain = self._get_domain(link)
-        cookie_file = f'/auth/{domain}.txt'
+        cookie_file = os.path.join(AUTH_DIR, f'{domain}.txt')
 
         if not os.path.exists(cookie_file):
             print(f"\n[-] {domain} (cookies): Не найдены.")
@@ -305,7 +307,7 @@ class VideoAPIService(BaseCloudProvider):
         if 'HTTP Error 429' in part:
             self.video_bans += 1
             self.antiban_series_count += 1
-            self.antiban_successes_since_pause = 0
+            # antiban_successes_since_pause не обнуляется: по нему решается, была ли пауза без успеха
             self._log_video_event('429')
             self._antiban_maybe_pause()
 
@@ -316,13 +318,10 @@ class VideoAPIService(BaseCloudProvider):
         logger.info(f"[yt-dlp] {part}")
 
     def _finalize_video_telemetry(self, elapsed):
-        """Строка сессии видео-провайдера в api_sessions (честные данные: без выдумок)"""
-        telemetry = self.app.telemetry
-        if telemetry is None:
-            return
+        """Среднее время попытки — на провайдере. Строку сессии в api_sessions пишет telemetry
+        один раз, в конце сессии (со ссылкой и пиками нагрузки), а не второй раз отсюда."""
         requests_count = max(self.video_attempts, 0)
-        avg_ms = int(elapsed / requests_count * 1000) if requests_count > 0 else 0
-        telemetry.finalize_video_session(requests_count, self.video_bans, avg_ms)
+        self.video_avg_ms = int(elapsed / requests_count * 1000) if requests_count > 0 else 0
 
     def _handle_download_result(self, process, start_time):
         """Обработка кода завершения yt-dlp и обновление статистики"""
@@ -376,10 +375,17 @@ class VideoAPIService(BaseCloudProvider):
         series_limit = CONFIG["ANTIBAN_429_SERIES"]
         if self.antiban_series_count < series_limit:
             return
-        if not self.antiban_successes_since_pause and self.antiban_tg_notified:
+        # Пауза «без успеха», если после неё не было ни одного успешного извлечения; успех между сериями
+        # начинает счёт таких пауз заново. antiban_tg_notified=True означает: пауза в сессии уже была
+        if self.antiban_successes_since_pause:
+            self.antiban_pauses_without_success = 0
+        elif self.antiban_tg_notified:
+            self.antiban_pauses_without_success += 1
+        if self.antiban_pauses_without_success >= CONFIG["ANTIBAN_PAUSES_LIMIT"]:
             self.antiban_abort = True
             self._log_video_event('antiban_abort')
-            logger.warning("[АНТИБАН] Паузы не помогают. Достойный отступ: остановка сессии.")
+            logger.warning(f"[АНТИБАН] {CONFIG['ANTIBAN_PAUSES_LIMIT']} пауз подряд без успеха. "
+                           "Достойный отступ: остановка сессии.")
             return
         self.antiban_series_count = 0
         pause = CONFIG["ANTIBAN_PAUSE_SEC"]

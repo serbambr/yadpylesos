@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import time
 from urllib.parse import urlparse, unquote
 
@@ -28,7 +29,8 @@ class DirectAPIService(BaseCloudProvider):
     def map_yandex_item(self, raw_item): return {}
 
     def _read_links(self):
-        """Чтение direct_links.txt: URL без дубликатов, пропуская комментарии и пустые"""
+        """Чтение direct_links.txt: URL без дубликатов, пропуская комментарии и пустые.
+        Файл не прочитан (нет, каталог, нет прав) — None: это не «пуст», а отказ."""
         urls = []
         try:
             with open(self.links_file, 'r', encoding='utf-8') as f:
@@ -38,39 +40,112 @@ class DirectAPIService(BaseCloudProvider):
                     if line not in urls: urls.append(line)
         except OSError as e:
             logger.error(f"[ОШИБКА] Не удалось прочитать {self.links_file}: {e}")
+            return None
         return urls
 
     def _comment_line(self, url):
-        """Комментирование обработанной строки (успех или пропуск). К-68: атомарно (tmp + os.replace)"""
+        """Комментирование обработанной строки (успех или пропуск) — перезапись файла по месту.
+        К-68 пересмотрен: каталог /config в контейнере доступен только на чтение — временный файл
+        рядом со списком не создать, а os.replace поверх подключённого тома запрещён ядром (EBUSY).
+        Поэтому «tmp + os.replace» внутри контейнера всегда заканчивался предупреждением, и
+        обработанные ссылки оставались активными. Теперь файл читается и пишется через один
+        дескриптор с усечением: тот же inode (том остаётся тем же), права не меняются.
+        Замена не атомарна: список мал, окно записи — миллисекунды."""
         try:
-            with open(self.links_file, 'r', encoding='utf-8') as f:
+            with open(self.links_file, 'r+', encoding='utf-8') as f:
                 lines = f.readlines()
-            tmp_file = f"{self.links_file}.tmp"
-            with open(tmp_file, 'w', encoding='utf-8') as f:
+                f.seek(0)
                 for line in lines:
                     if line.strip() == url:
                         f.write(f"# {url}\n")
                     else:
                         f.write(line)
-            os.replace(tmp_file, self.links_file)
+                f.truncate()
             logger.info(f"[ИНФО] Строка закомментирована: {url}")
         except OSError as e:
             logger.warning(f"[ВНИМАНИЕ] Не удалось закомментировать строку: {e}")
 
-    def _filename_from_url(self, url):
-        path = urlparse(url).path
-        name = unquote(os.path.basename(path)) if path else ''
-        # К-69: стабильный хэш вместо рандомизированного hash() (одна ссылка = одно имя)
-        stable = hashlib.md5(url.encode('utf-8'), usedforsecurity=False).hexdigest()[:8]
-        return self.app.sanitize_filename(name) if name else f"file_{stable}.bin"
+    @staticmethod
+    def _link_hash(url):
+        """К-69: стабильный хэш ссылки вместо рандомизированного hash() (одна ссылка = одно имя)"""
+        return hashlib.md5(url.encode('utf-8'), usedforsecurity=False).hexdigest()[:8]
 
-    def _head_size(self, url):
-        """HEAD-запрос: Content-Length или None (размер неизвестен)"""
+    def _name_from_disposition(self, value):
+        """Имя из Content-Disposition: filename* (RFC 5987) важнее filename; имени нет — ''"""
+        return self._extended_filename(value) or self._plain_filename(value)
+
+    def _extended_filename(self, value):
+        """filename* (RFC 5987): charset'lang'percent-код; значения нет или оно битое — ''"""
+        ext = re.search(r"filename\*\s*=\s*\"?([^\";\s]+)", value or '', re.I)
+        if not ext:
+            return ''
+        parts = ext.group(1).split("'", 2)
+        # имя пригодно, только если значение — цельный percent-код; обрыв вроде bad%ZZ — не имя
+        if len(parts) != 3 or not re.fullmatch(r'(?:%[0-9A-Fa-f]{2}|[^%])*', parts[2]):
+            return ''
         try:
-            r = self.session_cdn.head(url, timeout=15, allow_redirects=True)
-            length = r.headers.get('Content-Length')
+            return unquote(parts[2], encoding=parts[0] or 'utf-8', errors='strict')
+        except (UnicodeDecodeError, LookupError):
+            return ''
+
+    def _plain_filename(self, value):
+        """filename= из Content-Disposition (в кавычках или без); имени нет — ''"""
+        plain = re.search(r"filename\s*=\s*(?:\"((?:[^\"\\]|\\.)*)\"|([^;]*))", value or '', re.I)
+        if not plain:
+            return ''
+        name = (plain.group(1) or plain.group(2) or '').replace('\\"', '"').strip()
+        return unquote(name, errors='replace')
+
+    def _clean_name(self, raw):
+        """Имя к имени файла на диске: без пути, percent-декодировано, очищено sanitize_filename"""
+        return self.app.sanitize_filename(unquote(os.path.basename(raw.replace('\\', '/'))))
+
+    @staticmethod
+    def _has_ext(name):
+        """Имя с расширением («video.mp4»), а не без («get», «123»)"""
+        return 2 <= len(os.path.splitext(name)[1]) <= 7
+
+    def _filename_from_url(self, url, resp=None):
+        """Имя файла ссылки: Content-Disposition ответа; иначе последний элемент пути
+        адреса после перенаправлений или путь самой ссылки — имя с расширением важнее имени без
+        (адрес без имени даёт «get», «123»). Имени нет нигде — file_<хэш ссылки>.bin (К-69)"""
+        names = [self._clean_name(os.path.basename(urlparse(url).path))]  # путь самой ссылки
+        if resp is not None:
+            cd = self._clean_name(self._name_from_disposition(resp.headers.get('Content-Disposition')))
+            if cd:  # после очистки пусто («..») — не имя: смотрим адреса
+                return cd
+            if resp.url:
+                names.insert(0, self._clean_name(os.path.basename(urlparse(resp.url).path)))
+        names = [n for n in names if n]
+        if not names:
+            return f"file_{self._link_hash(url)}.bin"
+        return next((n for n in names if self._has_ext(n)), names[0])
+
+    def _name_taken(self, url, name, dest, size):
+        """Под этим именем на диске лежит файл другого размера — файл другой ссылки.
+        Для имени-хэша (file_<хэш>.bin) такого не бывает: оно уникально для ссылки"""
+        if size is None or name == f"file_{self._link_hash(url)}.bin":
+            return False
+        try:
+            on_disk_size = os.path.getsize(os.path.join(dest, name))
+        except OSError:
+            return False
+        return on_disk_size > 0 and on_disk_size != size
+
+    def _head(self, url):
+        """HEAD-запрос: ответ сервера (имя, размер) или None — сервер HEAD не отдаёт"""
+        try:
+            return self.session_cdn.head(url, timeout=15, allow_redirects=True)
+        except requests.exceptions.RequestException:
+            return None
+
+    @staticmethod
+    def _content_length(resp):
+        """Content-Length ответа или None (заголовка нет или значение не число)"""
+        length = resp.headers.get('Content-Length') if resp is not None else None
+        try:
             return int(length) if length and int(length) >= 0 else None
-        except (requests.exceptions.RequestException, ValueError):
+        except ValueError:
             return None
 
     def _download_simple(self, url, target):
@@ -103,6 +178,9 @@ class DirectAPIService(BaseCloudProvider):
     def process_direct_links(self, dest):
         """Главный метод: чтение ссылок, скачивание, комментирование обработанных"""
         urls = self._read_links()
+        if urls is None:
+            logger.error("[ОШИБКА] Файл прямых ссылок не прочитан — сессия прекращена.")
+            return False
         if not urls:
             logger.info("[ИНФО] direct_links.txt пуст (или все строки закомментированы).")
             return True
@@ -126,16 +204,26 @@ class DirectAPIService(BaseCloudProvider):
 
     def _process_single_link(self, url, dest):
         """Обработка одного URL. Возвращает: 'downloaded' | 'skipped' | 'failed'"""
-        fname = self._filename_from_url(url)
+        head = self._head(url)
+        size = self._content_length(head)
+        fname = self._filename_from_url(url, head)
         target = os.path.join(dest, fname)
         logger.info(f"[ПРЯМАЯ ССЫЛКА] {url} -> {fname}")
+
+        # Имя занято файлом другого размера: на диске лежит файл другой ссылки. К-69: своя копия —
+        # под именем с хэшем ссылки, у разных ссылок он разный
+        if self._name_taken(url, fname, dest, size):
+            base, ext = os.path.splitext(fname)
+            fname = f"{base}_{self._link_hash(url)}{ext}"
+            target = os.path.join(dest, fname)
+            logger.warning(f"  -> [ВНИМАНИЕ] '{base}' на диске уже есть другого размера "
+                           f"(на сервере {size}Б): скачиваю как '{fname}'")
 
         if os.path.exists(target) and os.path.getsize(target) > 0:
             logger.info(f"  -> [ПРОПУСК] '{fname}' (уже существует)")
             self._comment_line(url)
             return 'skipped'
 
-        size = self._head_size(url)
         if size:
             ok = self.app.engine.download_file_single(url, target, size)
             if not ok and not os.path.exists(target):

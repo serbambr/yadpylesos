@@ -2,7 +2,7 @@ import os
 import sqlite3
 import threading
 
-from yadpylesos import CONFIG, logger
+from yadpylesos import AUTH_DIR, CONFIG, logger
 
 
 class Telemetry:
@@ -52,63 +52,80 @@ class Telemetry:
         except sqlite3.Error as e:
             logger.warning(f"[ТЕЛЕМЕТРИЯ] Ошибка записи video_event: {e}")
 
-    def finalize_video_session(self, requests_count, bans, avg_ms):
-        if not self.conn: return
-        auth_mode = 'cookies' if os.path.exists('/auth/youtube.com.txt') else 'anonymous'
-        try:
-            with self._lock:
-                c = self.conn.cursor()
-                c.execute("""INSERT INTO api_sessions VALUES (
-                    datetime('now'), 'video', '', ?, ?, ?, ?, 0.0, 0.0, 0.0
-                )""", (auth_mode, requests_count, bans, avg_ms))
-                self.conn.commit()
-        except sqlite3.Error as e:
-            logger.warning(f"[ТЕЛЕМЕТРИЯ] Ошибка записи video-сессии: {e}")
-
     def finalize_session(self, app):
+        """Одна строка на сессию — в конце сессии. Метку провайдера ставит фабрика
+        (app.telemetry_provider): по флагам ядра Telegram определялся как yandex, а видео
+        писало вторую строку из apivideo (finalize_video_session) — теперь строка одна."""
         if not self.conn: return
         try:
             with self._lock:
-                provider, auth_mode = self._get_session_context(app)
-                avg_api_ms = (app.stats['api_time'] / app.stats['api_req_count'] * 1000) if app.stats['api_req_count'] > 0 else 0
-                self._insert_session_record(app, provider, auth_mode, avg_api_ms)
+                provider = app.telemetry_provider
+                requests, bans, avg_ms = self._session_counters(app, provider)
+                self._insert_session_record(app, provider, self._auth_mode(app, provider), requests, bans, avg_ms)
                 self.conn.commit()
         except sqlite3.Error as e:
             logger.warning(f"[ТЕЛЕМЕТРИЯ] Ошибка записи сессии: {e}")
 
-    def _get_session_context(self, app):
-        provider = self._provider_name(app)
-        auth_mode = self._auth_mode(app, provider)
-        return provider, auth_mode
+    @staticmethod
+    def _session_counters(app, provider):
+        """Запросы, баны и среднее время — в единицах самого провайдера: видео — попытки
+        скачивания и 429 от yt-dlp, Telegram — обработанные сообщения и FloodWait (аналог 429),
+        остальные — API-запросы ядра."""
+        if provider == 'video':
+            return app.api.video_attempts, app.api.video_bans, app.api.video_avg_ms
+        if provider == 'telegram':
+            return app.api.tg_requests, app.api.tg_bans, app.api.tg_avg_ms
+        requests = app.stats['api_req_count']
+        avg_ms = int(app.stats['api_time'] / requests * 1000) if requests > 0 else 0
+        return requests, app.stats['retries'], avg_ms
+
+    @classmethod
+    def _auth_mode(cls, app, provider):
+        """Режим авторизации строки телеметрии: диспетчер по метке провайдера и по одному
+        помощнику на провайдера. Прежний монолит радон оценивал в 11 (ранг C).
+        Для меток yandex, google, telegram и video результат прежний."""
+        if provider == 'yandex':
+            return cls._auth_yandex(app)
+        if provider == 'google':
+            return cls._auth_google()
+        if provider == 'telegram':
+            return cls._auth_telegram(app)
+        if provider == 'mailru':
+            return 'none'  # провайдер-заглушка: авторизации нет, сессия отказывает на старте
+        return cls._auth_video(app)
 
     @staticmethod
-    def _provider_name(app):
-        if getattr(app, 'is_google_provider', False):
-            return "google"
-        if app.is_video_provider:
-            return "video"
-        return "yandex"
-
-    @staticmethod
-    def _auth_mode(app, provider):
-        if provider == "google":
-            return "oauth" if os.path.exists('/auth/g_token.json') else "api_key"
-        if provider != "yandex":
-            domain = app.link.replace('www.', '').replace('m.', '')
-            if 'youtube.com' in domain or 'youtu.be' in domain:
-                domain = 'youtube.com'
-            return "cookies" if os.path.exists(f'/auth/{domain}.txt') else "anonymous"
+    def _auth_yandex(app):
         if app.yad_token:
             return "oauth"
         return "cookies" if os.path.exists(app.cookie_file) else "anonymous"
 
-    def _insert_session_record(self, app, provider, auth_mode, avg_api_ms):
+    @staticmethod
+    def _auth_google():
+        return "oauth" if os.path.exists(os.path.join(AUTH_DIR, 'g_token.json')) else "api_key"
+
+    @staticmethod
+    def _auth_telegram(app):
+        # путь сессии — у провайдера (TelegramArchiveProvider.SESSION_FILE, единственное место);
+        # без файла канал не архивируется. Импорт apitelegram сюда невозможен: нужен pyrogram
+        session_file = app.api.SESSION_FILE
+        return "session" if os.path.exists(session_file) else "none"
+
+    @staticmethod
+    def _auth_video(app):
+        # метка video и любые прочие значения: куки домена ссылки, youtube — одним именем
+        domain = app.link.replace('www.', '').replace('m.', '')
+        if 'youtube.com' in domain or 'youtu.be' in domain:
+            domain = 'youtube.com'
+        return "cookies" if os.path.exists(os.path.join(AUTH_DIR, f'{domain}.txt')) else "anonymous"
+
+    def _insert_session_record(self, app, provider, auth_mode, requests, bans, avg_ms):
         c = self.conn.cursor()  # type: ignore[union-attr]
         c.execute("""INSERT INTO api_sessions VALUES (
             datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?
         )""", (
-            provider, app.link, auth_mode, app.stats['api_req_count'], app.stats['retries'],
-            int(avg_api_ms), app.stats.get('peak_cpu_temp', 0), app.stats.get('peak_load_avg', 0),
+            provider, app.link, auth_mode, requests, bans,
+            avg_ms, app.stats.get('peak_cpu_temp', 0), app.stats.get('peak_load_avg', 0),
             app.stats.get('peak_io_latency_ms', 0)
         ))
 

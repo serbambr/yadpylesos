@@ -3,8 +3,9 @@ import os
 import random
 import re
 import time
+import traceback
 
-from yadpylesos import CONFIG, DownloadStatus, BaseCloudProvider, logger
+from yadpylesos import AUTH_DIR, CONFIG, DOWNLOAD_DIR, DownloadStatus, BaseCloudProvider, logger
 
 
 class GoogleDriveAPIService(BaseCloudProvider):
@@ -49,7 +50,7 @@ class GoogleDriveAPIService(BaseCloudProvider):
     @staticmethod
     def _read_secret(name):
         try:
-            with open(os.path.join('/auth', name), 'r', encoding='utf-8') as f:
+            with open(os.path.join(AUTH_DIR, name), 'r', encoding='utf-8') as f:
                 value = f.read().strip()
             if value:
                 return value
@@ -57,12 +58,20 @@ class GoogleDriveAPIService(BaseCloudProvider):
             pass
         return None
 
+    @staticmethod
+    def _refuse_no_credentials():
+        """Отказ без ключа API и без OAuth-токена: причина — строкой в журнал сессии, затем остановка.
+        Без строки причина уходила только в уведомление (--notify-tg), а без него отказ был немым."""
+        logger.critical("[КРИТИЧНО] Google Drive: нет ни ключа API (файл auth/g_api_key), "
+                       "ни рабочего OAuth-токена (auth/g_token.json). Остановка: скачивание не начато.")
+        raise SystemExit("config file not found: auth/g_api_key (см. MANUAL: GCP-этап)")
+
     def _get_service(self):
         """Ленивый build. Приоритет: OAuth (S1/S2) -> API key (S3). Таймаут 300с
         (5 мин на чанк: мёртвый туннель не молчит 20 минут; SDK retry внутри)."""
         if self._service is None:
             if not self.api_key and not self._load_oauth_credentials():
-                raise SystemExit("config file not found: auth/g_api_key (см. MANUAL: GCP-этап)")
+                self._refuse_no_credentials()
             import httplib2
             from googleapiclient.discovery import build
             http = httplib2.Http(timeout=300)
@@ -81,7 +90,7 @@ class GoogleDriveAPIService(BaseCloudProvider):
     def preflight_api_check(self):
         """Fail-Fast: отсутствие кред — честный отказ на старте (не печать-и-работа)"""
         if not self.api_key and not self._load_oauth_credentials():
-            raise SystemExit("config file not found: auth/g_api_key (см. MANUAL: GCP-этап)")
+            self._refuse_no_credentials()
         try:
             self._get_service()
             logger.info("[INFO] Google-провайдер (Drive API v3) активирован.")
@@ -140,6 +149,8 @@ class GoogleDriveAPIService(BaseCloudProvider):
             return items, None
         except Exception as e:  # noqa: BLE001
             logger.error(f"[ОШИБКА GOOGLE] Листинг {current_path}: {e}")
+            # §9: стек сбоя — следующей строкой в журнал и консоль (SecretFilter маскирует секреты в тексте)
+            logger.error(traceback.format_exc().rstrip())
             return None, None
 
     def map_yandex_item(self, raw_item):
@@ -302,11 +313,11 @@ class GoogleDriveAPIService(BaseCloudProvider):
         pending = 0
         for gpath, gid, _name, size, md5 in c.fetchall():
             self.app.check_status()
-            local = os.path.join('/download', gpath)
+            local = os.path.join(DOWNLOAD_DIR, gpath)
             if gpath in seen_paths:
                 suffix = f"[{gid[:8]}]"
                 base, ext = os.path.splitext(gpath)
-                local = os.path.join('/download', f"{base}{suffix}{ext}")
+                local = os.path.join(DOWNLOAD_DIR, f"{base}{suffix}{ext}")
             else:
                 seen_paths[gpath] = gid
             if self._process_item(local, gpath, size, md5):
@@ -327,6 +338,9 @@ class GoogleDriveAPIService(BaseCloudProvider):
         """process_item-семантика (канон Яндекса): seen + skip/queue"""
         with self.app.stats_lock:
             self.app.stats['files_seen'] += 1
+        if size == 0:
+            self._handle_zero_byte_file(local, gpath)
+            return True
         local_size = self.app.db.get_file_size(local)
         exists = local_size is not None and local_size == size and size > 0
         if exists and md5:
@@ -340,6 +354,45 @@ class GoogleDriveAPIService(BaseCloudProvider):
                                  show_progress=True)
             return True
         return False
+
+    def _handle_zero_byte_file(self, local, gpath):
+        """Пустой файл (канон Яндекса — _handle_zero_byte_file): в очередь не попадает, запроса нет"""
+        name = os.path.basename(gpath)
+        try:
+            local_size = os.path.getsize(local)
+            mtime = os.path.getmtime(local)
+        except OSError:
+            local_size, mtime = -1, 0
+        if local_size > 0:
+            if self.app.db.get_file_size(local) != local_size:
+                logger.warning(f"[ВНИМАНИЕ] 📄 '{name}' на диске {local_size}Б, а на Google Drive 0Б. "
+                               "Сохраняем локальный.")
+            self.app.db.upsert_local_file(local, local_size, seen=1, mtime=mtime)
+            return
+        if local_size == 0:
+            self.app.db.upsert_local_file(local, 0, seen=1, mtime=mtime)
+            self.app.verbose_log(f"[ПУСТОЙ ФАЙЛ] 📄 '{name}' (0Б на диске и на Google Drive)",
+                                 show_progress=False)
+            return
+        try:
+            self._prepare_local_dir(local)
+            with open(local, 'w'):
+                pass
+            self.app.chown_file(local)
+            try:
+                mtime = os.path.getmtime(local)
+            except OSError:
+                mtime = 0
+            self.app.db.upsert_local_file(local, 0, seen=1, mtime=mtime)
+            self.app.verbose_log(f"[СОЗДАН ПУСТОЙ ФАЙЛ] 📄 '{name}'", show_progress=False)
+            with self.app.stats_lock:
+                self.app.stats['zero_byte_created'] += 1
+        except OSError as e:
+            logger.error(f"[ОШИБКА] Создание пустого файла '{name}': {e}")
+            if self._is_fs_apoptosis(e):
+                self.app.check_apoptosis(e)
+            with self.app.stats_lock:
+                self.app.stats['errors'] += 1
 
     # --- Скачивание (канон: cdn_time-замер, AIMD, Jidoka-порог, апоптоз) ---
 
@@ -372,7 +425,13 @@ class GoogleDriveAPIService(BaseCloudProvider):
     def _register_success(self, gid, local_path, yandex_size):
         """Успех: очередь + local_files + сброс Jidoka-счётчика (канон движка)"""
         self.app.db.mark_as_downloaded(gid)
-        md5 = self._tree_md5(gid)
+        # В md5_local — контрольная сумма файла, реально записанного на диск (а не удалённая из дерева):
+        # только тогда сверка «файл на месте» в _process_item замечает битую загрузку
+        md5 = self._md5_of_file(local_path)
+        remote_md5 = self._tree_md5(gid)
+        if md5 and remote_md5 and md5 != remote_md5:
+            logger.warning(f"[ВНИМАНИЕ] Файл '{os.path.basename(local_path)}': MD5 после загрузки не совпал "
+                           "с контрольной суммой Google Drive. Файл будет скачан заново при следующем запуске.")
         try:
             mtime = os.path.getmtime(local_path)
         except OSError:
@@ -447,15 +506,20 @@ class GoogleDriveAPIService(BaseCloudProvider):
         if self._is_fs_apoptosis(e):
             self.app.check_apoptosis(e)
             return
+        # §9: стек сбоя — строкой после причины, в журнал и консоль (SecretFilter маскирует секреты
+        # в тексте). Вызов идёт из except блока _download_one — стек берётся у текущего исключения
+        stack = traceback.format_exc().rstrip()
         if self._is_quota_error(e):
             self._consecutive_failures += 1
             logger.error(f"[ОШИБКА GOOGLE] {name}: {self._translate_error(e)} "
                          f"(суточный лимит — остановка серии после {self._JIDOKA_LIMIT})")
+            logger.error(stack)
             return
         self._consecutive_failures += 1
         self.current_api_pause = min(self.MAX_API_PAUSE, self.current_api_pause * 1.5)
         self._pause_backoff()
         logger.error(f"[ОШИБКА GOOGLE] {name}: {self._translate_error(e)}")
+        logger.error(stack)
 
     @staticmethod
     def _is_fs_apoptosis(e):
@@ -491,6 +555,8 @@ class GoogleDriveAPIService(BaseCloudProvider):
                 supportsAllDrives=True).execute()
         except Exception as e:  # noqa: BLE001
             logger.error(f"[ОШИБКА GOOGLE] {self._translate_error(e)}")
+            # §9: стек сбоя — следующей строкой в журнал и консоль (SecretFilter маскирует секреты в тексте)
+            logger.error(traceback.format_exc().rstrip())
             return False
         if meta.get('mimeType', '').startswith('application/vnd.google-apps.'):
             return self._export_document(gid, meta.get('name', gid), dest)
@@ -510,11 +576,24 @@ class GoogleDriveAPIService(BaseCloudProvider):
 
     def _unique_file_path(self, safe, gid):
         """Антиколлизия файлового маршрута: существующее имя чужого файла -> [id8]"""
-        local = os.path.join('/download', safe)
+        local = os.path.join(DOWNLOAD_DIR, safe)
         if not os.path.exists(local):
             return local
         base, ext = os.path.splitext(local)
         return f"{base}[{gid[:8]}]{ext}"
+
+    @staticmethod
+    def _md5_of_file(local):
+        """MD5 содержимого файла на диске (порциями по 8 МиБ); None — файл не читается"""
+        try:
+            import hashlib
+            h = hashlib.md5(usedforsecurity=False)
+            with open(local, 'rb') as f:
+                for chunk in iter(lambda: f.read(8 * 1024 * 1024), b''):
+                    h.update(chunk)
+            return h.hexdigest()
+        except OSError:
+            return None
 
     @staticmethod
     def _file_matches(local, size, md5):
@@ -522,15 +601,10 @@ class GoogleDriveAPIService(BaseCloudProvider):
         try:
             if not os.path.exists(local):
                 return False
-            if os.path.getsize(local) != size or size == 0:
+            if os.path.getsize(local) != size:
                 return False
             if md5:
-                import hashlib
-                h = hashlib.md5(usedforsecurity=False)
-                with open(local, 'rb') as f:
-                    for chunk in iter(lambda: f.read(8 * 1024 * 1024), b''):
-                        h.update(chunk)
-                return h.hexdigest() == md5
+                return GoogleDriveAPIService._md5_of_file(local) == md5
             return True
         except OSError:
             return False
@@ -539,7 +613,7 @@ class GoogleDriveAPIService(BaseCloudProvider):
 
     def _export_document(self, doc_id, name, dest):
         """Экспорт: GOOGLE_EXPORT_DOCS!=0 (дефолт on); лимит 10МБ — Jidoka-пропуск"""
-        if str(os.environ.get('GOOGLE_EXPORT_DOCS', '1')).strip() in ('0', 'off', 'false'):
+        if not CONFIG["GOOGLE_EXPORT_DOCS"]:
             logger.info(f"[ИНФО] Экспорт {name} пропущен (GOOGLE_EXPORT_DOCS=0).")
             return True
         from googleapiclient.http import MediaIoBaseDownload
@@ -548,7 +622,7 @@ class GoogleDriveAPIService(BaseCloudProvider):
             kind = 'document'
         export_mime, ext = self._DOCS_MIME[kind]
         safe = self.app.sanitize_filename(name or doc_id)
-        local = os.path.join('/download', f"{safe}{ext}")
+        local = os.path.join(DOWNLOAD_DIR, f"{safe}{ext}")
         p_path = local + '.gpart'
         try:
             request = self._get_service().files().export(fileId=doc_id, mimeType=export_mime)
@@ -575,6 +649,9 @@ class GoogleDriveAPIService(BaseCloudProvider):
             if 'Экспорт' in reason or 'exceed' in reason.lower():
                 with self.app.stats_lock:
                     self.app.stats['skipped'] += 1
+            else:
+                # §9: стек сбоя — следующей строкой в журнал и консоль; лимит экспорта — штатный пропуск
+                logger.error(traceback.format_exc().rstrip())
             return False
 
     @staticmethod
@@ -623,9 +700,10 @@ class GoogleDriveAPIService(BaseCloudProvider):
                 'client_secret': client_secret,
                 'scopes': ['https://www.googleapis.com/auth/drive.readonly']
             }
-            with open('/auth/g_token.json', 'w', encoding='utf-8') as f:
+            token_file = os.path.join(AUTH_DIR, 'g_token.json')
+            with open(token_file, 'w', encoding='utf-8') as f:
                 json.dump(token_data, f, indent=2)
-            os.chmod('/auth/g_token.json', 0o600)
+            os.chmod(token_file, 0o600)
             print("[УСПЕХ] OAuth-токен сохранён: auth/g_token.json (refresh долгоживущий).")
             return True
         except Exception as e:  # noqa: BLE001
@@ -639,7 +717,7 @@ class GoogleDriveAPIService(BaseCloudProvider):
         try:
             import json
             from google.oauth2.credentials import Credentials
-            with open('/auth/g_token.json', 'r', encoding='utf-8') as f:
+            with open(os.path.join(AUTH_DIR, 'g_token.json'), 'r', encoding='utf-8') as f:
                 data = json.load(f)
             self._oauth_credentials = Credentials(
                 token=data.get('token'),

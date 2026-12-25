@@ -1,15 +1,18 @@
 # Я.Д-Пылесос / YA.D-Pylesos
 
-Я.Д-Пылесос — утилита для скачивания с Яндекс.Диска, YouTube и Boosty на Linux ARM64 (QNAP NAS) и AMD64 (Fedora WS).
+Я.Д-Пылесос — утилита для скачивания с Яндекс.Диска, Google Drive, YouTube, Boosty, каналов Telegram и по прямым ссылкам на Linux ARM64 (QNAP NAS) и AMD64 (Fedora WS).
 Код написан полностью с использованием AI-Assisted Development (LLM). В проекте автор выступает в роли Product Owner / Project Manager / System Architect / QA Engineer.
 @serbambr
 
 ## Возможности
 
-*   **Модульная архитектура (Мультивендорность):** Логика провайдеров вынесена в модули (`apicloudyandex.py`, `apivideo.py`, заглушка `apicloudmail.py` для Mail.ru). Ядро не знает устройства облака — только стандартный интерфейс провайдера. Диспетчеризация по домену ссылки; домены без спец-логики идут через универсальную yt-dlp-обёртку.
+*   **Модульная архитектура (Мультивендорность):** Логика провайдеров вынесена в модули: `apicloudyandex.py` (Яндекс.Диск), `apivideo.py` (YouTube, Boosty и другие площадки yt-dlp), `apicloudegoogle.py` (Google Drive), `apitelegram.py` (Telegram), `apidirect.py` (прямые ссылки); `apicloudmail.py` — заглушка Mail.ru, в диспетчере не участвует. Ядро не знает устройства облака — только стандартный интерфейс провайдера. Провайдер выбирает ссылка: `t.me/<канал>` — Telegram, служебное слово `direct_links` — прямые ссылки, домен Яндекс.Диска — Яндекс, `drive.google.com` и `docs.google.com` — Google Drive; всё остальное идёт через универсальную yt-dlp-обёртку.
 *   **Яндекс-пайплайн (трёхступенчатый):** Инкрементальное сканирование диска (Mark and Sweep) -> Сверка с API (кэш дерева в SQLite) -> Многопоточное скачивание.
 *   **YouTube-подсистема (yt-dlp):** Каналы/плейлисты/одиночные видео; субтитры ru/en (включая автогенерацию) в .srt; вшивание обложки и метаданных; SponsorBlock (все категории); архив скачанного; антибан-паузы. JS-челленджи YouTube решаются через Node.js runtime, скрипт-решатель живёт в persistent-кэше на хосте (сеть для него не нужна).
 *   **Boosty (через yt-dlp):** Посты авторов (`boosty.to/<автор>/posts/<id>`) по подписке — куки сессии в `auth/boosty.to.txt`; медиа-галереи постов (включая full_hd); антиколлизия имён (`[id]` в имени файла). Детали — в USAGE.
+*   **Google Drive:** Публичные папки — по трёхступенчатому конвейеру Яндекса (кэш дерева в SQLite со сроком жизни `CACHE_TTL_DAYS`, сверка с диском, очередь), одиночный файл — напрямую; ярлыки разворачиваются. Вход — ключ API (`auth/g_api_key`) или OAuth (`--g-login`, у него приоритет). Google Docs, Таблицы и Презентации по ссылке выгружаются файлами — настройка `GOOGLE_EXPORT_DOCS`. Детали — в USAGE.
+*   **Telegram (каналы):** Ссылка `t.me/<канал>`; медиа — в папку приёма с именем `<id сообщения>_<имя файла>`, тексты постов — в подпапку `_posts`. Уже скачанное пропускается по диску, без базы и архива. Вход — `--tg-login` (заранее файл `auth/tg_api.json` с `api_id` и `api_hash`); работает только через туннель — флаг `--vpn`. Детали — в USAGE.
+*   **Прямые ссылки:** `config/direct_links.txt` — анонимные URL без истории и архива; обработанные строки комментируются. Детали — в USAGE.
 *   **PO-токен (bgutil):** Локальный провайдер Proof-of-Origin (Node, порт 4416) поднимается на время сессии и прогревается до старта yt-dlp. Защищает от bot-check; для age-gated контента форматы ограничены политикой SABR YouTube (актуальный потолок — 360p).
 *   **Изоляция БД (BL-DB-Split):** Каждая ссылка — своя БД SQLite (`db/<имя_контейнера>.db`). Нет блокировок при параллельной работе; повреждённая БД уходит в карантин целиком (с -wal/-shm), процесс пересоздаёт её чистой.
 *   **VPN-слой (Xray-core, SSOT портов):** При бане API/блокировке — туннель из `vpn/link*.txt` (VLESS/Trojan/Hysteria, Reality). Единый источник порта `PROXY_PORT` (SOCKS 10808 / HTTP 10809). Ротация серверов при бане, Watchdog процесса, аудит-лог смены IP.
@@ -21,13 +24,15 @@
 *   **Безопасность данных:** MD5-проверка, Zero Trust к аргументам, карантин БД, `.pid`-защита от дублей, `--user` контейнера = пользователь NAS, auth/ 700, секреты не логируются (SecretFilter).
 *   **Менеджер ссылок + `--batch`:** Интерактивный CLI (`source_links.txt`, rw-монтирование, Tab-автодополнение). Пакетный режим уходит в фон по Ctrl+C, ведёт лог и отчёт по оставшимся.
 *   **Умные уведомления Telegram:** `--notify-tg` с переводом ошибок на человеческий язык и ретраями отправки.
-*   **Конвейер качества:** `./check.sh` — py_compile + ruff (CC<=9) + radon + vulture + shellcheck одним запуском.
+*   **Конвейер качества:** `./check.sh` — 11 шагов одним запуском: py_compile, ruff (CC<=9), radon, vulture, shellcheck, mypy, bandit, detect-secrets, pylint, pip-audit, gitleaks. Отчёты шага gitleaks — в `report/`: `gitleaks_triage.md` (разбор с маскированными значениями) и `gitleaks-report.json` (полный, значения открыты).
 
 ## Служебные команды
 
 | Команда | Действие |
 |---|---|
-| `--auth-status [ссылка]` | Проверка OAuth/куков (Яндекс), куков видео-провайдеров (YouTube, Boosty) |
+| `--auth-status [ссылка]` | Проверка OAuth/куков (Яндекс), куков видео-провайдеров (YouTube, Boosty), учётных данных Google Drive и сессии Telegram |
+| `--tg-login` / `--tg-logout` | Вход в Telegram (создание сессии) / выход: своя сессия отзывается на сервере, файл сессии удаляется |
+| `--g-login` | OAuth-вход в Google Drive (сохраняет `auth/g_token.json`) |
 | `--db-stats` | Статистика всех БД + телеметрия (по блокам на провайдера) |
 | `--db-check` | integrity_check всех БД |
 | `--vacuum` | VACUUM всех БД |
@@ -50,8 +55,13 @@
     ./yadpylesos.sh 'mychannel' 'https://www.youtube.com/@name/videos' '/share/downloads/yt' 0 -v --notify-tg
 5.  **Boosty — пост:**
     ./yadpylesos.sh 'mypost' 'https://boosty.to/<автор>/posts/<id>' '/share/downloads/boosty' 0 -v
-6.  **Пакетный режим:** `./yadpylesos.sh --batch` (менеджер) или `--batch-auto` (cron).
-7.  **Качество кода:** `./check.sh`.
+6.  **Google Drive — публичная папка** (нужен `auth/g_api_key` или вход `--g-login`; без того и другого сессия останавливается до скачивания):
+    ./yadpylesos.sh 'mydrive' 'https://drive.google.com/drive/folders/<id>' '/share/downloads/gdrive' 0 -v
+7.  **Telegram — канал** (сначала вход `./yadpylesos.sh --tg-login --vpn`; скачивание — только с флагом `--vpn`):
+    ./yadpylesos.sh 'mytg' 't.me/<канал>' '/share/downloads/tg' 0 -v --vpn
+8.  **Прямые ссылки:** `./yadpylesos.sh 'mydirect' 'direct_links' '/share/downloads/direct' 0 -v` (список — `config/direct_links.txt`).
+9.  **Пакетный режим:** `./yadpylesos.sh --batch` (менеджер) или `--batch-auto` (cron).
+10. **Качество кода:** `./check.sh`.
 
 ## Особенности сети
 

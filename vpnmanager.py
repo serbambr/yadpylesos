@@ -232,7 +232,9 @@ class VpnManager:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(1)
                 if s.connect_ex(('127.0.0.1', port)) == 0: return True
-            time.sleep(1)
+            # Ожидание прерывается сигналом остановки: docker stop не ждёт остаток таймаута
+            if self.stop_event.wait(1):
+                return False
         return False
 
     # --- Публичное ядро VpnService ---

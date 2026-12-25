@@ -3,7 +3,7 @@
 # ==========================================
 # Проект: Я.Д-Пылесос / YA.D-Pylesos
 # Скрипт: yadpylesos.sh
-# Версия: 15.5
+# Версия: 15.6
 # ==========================================
 
 set -euo pipefail
@@ -46,7 +46,6 @@ else
 fi
 
 DOCKER_IMG="${DOCKER_IMG:-yadpylesos-slim}"
-MAX_RUNTIME="${MAX_RUNTIME:-21600}"
 
 SCRIPT_RESOLVED="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 BASE_DIR="$(cd "$(dirname "$SCRIPT_RESOLVED")" && pwd)"
@@ -57,6 +56,7 @@ REPORT_DIR="$BASE_DIR/report"
 DB_DIR="$BASE_DIR/db"
 AUTH_DIR="$BASE_DIR/auth"
 SOURCES_TXT="$BASE_DIR/config/source_links.txt"
+DIRECT_LINKS_TXT="$BASE_DIR/config/direct_links.txt"
 ENV_FILE="$BASE_DIR/.env"
 ENV_ARGS=()
 DNS_ARGS=()
@@ -153,30 +153,47 @@ validate_folder() {
     return 1
 }
 
+# Атомарная замена файла: новое содержимое приходит на стандартный ввод.
+# Временный файл создаётся в том же каталоге, что и заменяемый, — тогда mv это rename(2)
+# на любой файловой системе, и читатель не видит наполовину записанный файл.
+# Права переносятся с оригинала (mktemp даёт 600). Не записалось — временный файл
+# удалён, оригинал прежний. Выход: 0 — заменён, 1 — оригинал не тронут.
+swap_file() {
+    local sf_dst="$1" sf_tmp sf_rc=0
+    sf_tmp=$(mktemp "$sf_dst.XXXXXX") || return 1
+    chmod "$(stat -c '%a' "$sf_dst")" "$sf_tmp" || sf_rc=$?
+    [ "$sf_rc" -ne 0 ] || cat > "$sf_tmp" || sf_rc=$?
+    if [ "$sf_rc" -ne 0 ]; then
+        rm -f "$sf_tmp"
+        echo -e "${RED}[ОШИБКА]${NC} Не удалось записать '$sf_dst' — файл оставлен прежним." >&2
+        return 1
+    fi
+    mv -f "$sf_tmp" "$sf_dst"
+}
+
 upsert_source() {
     [ ! -f "$SOURCES_TXT" ] && echo "# Имя | Ссылка | Папка | Файлов | Опции" > "$SOURCES_TXT"
     local u_cname="$1" u_link="$2" u_dest="$3" u_total="$4" u_opts="${5:-}"
-    local tmp_file
-    tmp_file=$(mktemp)
     local found=0
-    while IFS= read -r line || [ -n "$line" ]; do
-        local clean_line
-        clean_line=$(echo "$line" | sed 's/^#//')
-        local line_cname
-        line_cname=$(echo "$clean_line" | cut -d'|' -f1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-        if [ "$line_cname" == "$u_cname" ]; then
-            local old_opts
-            old_opts=$(echo "$clean_line" | cut -d'|' -f5 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-            echo "# $u_cname | $u_link | $u_dest | $u_total | $old_opts" >> "$tmp_file"
-            found=1
-        else
-            echo "$line" >> "$tmp_file"
+    {
+        while IFS= read -r line || [ -n "$line" ]; do
+            local clean_line
+            clean_line=$(echo "$line" | sed 's/^#//')
+            local line_cname
+            line_cname=$(echo "$clean_line" | cut -d'|' -f1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            if [ "$line_cname" == "$u_cname" ]; then
+                local old_opts
+                old_opts=$(echo "$clean_line" | cut -d'|' -f5 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+                echo "# $u_cname | $u_link | $u_dest | $u_total | $old_opts"
+                found=1
+            else
+                echo "$line"
+            fi
+        done < "$SOURCES_TXT"
+        if [ "$found" -eq 0 ]; then
+            echo "# $u_cname | $u_link | $u_dest | $u_total | $u_opts"
         fi
-    done < "$SOURCES_TXT"
-    if [ "$found" -eq 0 ]; then
-        echo "# $u_cname | $u_link | $u_dest | $u_total | $u_opts" >> "$tmp_file"
-    fi
-    mv "$tmp_file" "$SOURCES_TXT"
+    } | swap_file "$SOURCES_TXT"
 }
 
 parse_args() {
@@ -203,8 +220,8 @@ parse_args() {
                 fi ;;
             --quantity-files=*)
                 Q_FILES="${1#*=}"
-                if ! [[ "$Q_FILES" =~ ^[0-9]+$ ]] || [ "$Q_FILES" -lt 1 ]; then
-                    echo -e "${RED}[ОШИБКА]${NC} --quantity-files положительное."; exit 1
+                if ! [[ "$Q_FILES" =~ ^[0-9]+$ ]] || [ "$Q_FILES" -lt 1 ] || [ "$Q_FILES" -gt 8 ]; then
+                    echo -e "${RED}[ОШИБКА]${NC} --quantity-files от 1 до 8."; exit 1
                 fi ;;
             --md5=*) MD5_TARGET="${1#*=}" ;;
             --move-extra=*) MOVE_EXTRA="$(norm_path "${1#*=}")" ;;  # №117
@@ -411,7 +428,6 @@ docker_run_service() {
     # shellcheck disable=SC2086,SC2068  # CODE_VOLUMES/пути: сплит штатный
     for line in ${CODE_VOLUMES[@]} \
         -v "$BASE_DIR/config":/config:ro \
-        -v "$BASE_DIR/config/direct_links.txt":/config/direct_links.txt \
         -v "$BASE_DIR/config/source_links.txt":/config/source_links.txt \
         -v "$AUTH_DIR":/auth -v "$BASE_DIR/vpn":/vpn -v "$REPORT_DIR":/report \
         -v "$DB_DIR":/db -v "$BASE_DIR/history":/history \
@@ -420,6 +436,11 @@ docker_run_service() {
         -v "$THERMAL_CPU_PATH":/sys_thermal_cpu:ro; do
         MOUNTS+=("$line")
     done
+    # direct_links.txt — том только если файл есть на хосте: иначе Docker создал бы от root
+    # каталог с именем файла. Отказ по отсутствию файла — в run_download, до запуска контейнера.
+    if [ -f "$DIRECT_LINKS_TXT" ]; then
+        MOUNTS+=(-v "$DIRECT_LINKS_TXT":/config/direct_links.txt)
+    fi
 
     # DEST-ветка: только при непустом dest (существование проверено вызывающим)
     if [ -n "$dest" ]; then
@@ -472,23 +493,21 @@ run_container_interactive_md5() {
 supervise_session() {
     if [ "$AUTO_MODE" == "1" ]; then
         if [ "$BATCH_AUTO" == "1" ]; then
-            local elapsed=0
             local poll_int="${CONTAINER_POLL_INTERVAL:-10}"
             while $DOCKER_CMD inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -qw "true"; do
                 sleep "$poll_int"
-                elapsed=$((elapsed + poll_int))
-                if [ "$elapsed" -ge "$MAX_RUNTIME" ]; then
-                    echo -e "${RED}[ВНИМАНИЕ]${NC} Лимит времени ($MAX_RUNTIME сек). Остановка."
-                    $DOCKER_CMD stop "$CONTAINER_NAME" > /dev/null 2>&1 || true
-                    break
-                fi
             done
             $DOCKER_CMD logs "$CONTAINER_NAME"
         else
             $DOCKER_CMD logs -f "$CONTAINER_NAME"
         fi
+        # Код завершения контейнера читается до cleanup: тот удаляет контейнер, и узнать код будет уже нельзя.
+        # Код не прочитался — сессия считается неуспешной (код 1)
+        local session_rc
+        session_rc=$($DOCKER_CMD inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME" 2>/dev/null) || session_rc=""
+        case "$session_rc" in ''|*[!0-9]*) session_rc=1 ;; esac
         cleanup "$CONTAINER_NAME"
-        return 0
+        return "$session_rc"
     fi
     $DOCKER_CMD logs --tail "$TAIL_LINES" -f "$CONTAINER_NAME" &
     local logs_pid=$!
@@ -523,6 +542,19 @@ run_download() {
 
     # Модель «существует или отказ»: проверка ДО docker
     validate_folder "$DEST" || exit 1
+
+    # Файл прямых ссылок — до запуска контейнера: без него Docker создал бы каталог с именем файла.
+    # return, а не exit: в --batch строка пропускается с причиной, пакет идёт дальше;
+    # в ручном режиме ненулевой возврат run_download при set -e завершает скрипт с кодом 1
+    if [ "$DL_LINK" == "direct_links" ] && [ ! -f "$DIRECT_LINKS_TXT" ]; then
+        echo -e "${RED}[ОШИБКА]${NC} Файл '$DIRECT_LINKS_TXT' не найден — прямые ссылки не запущены."
+        if [ -d "$DIRECT_LINKS_TXT" ]; then
+            echo -e "${YELLOW}[ИНФО]${NC} Это каталог: так бывает, когда файл монтировался за отсутствием. Удалите его: rmdir '$DIRECT_LINKS_TXT'"
+        else
+            echo -e "${YELLOW}[ИНФО]${NC} Создайте файл: одна ссылка на строку, '#' — комментарий."
+        fi
+        return 1
+    fi
 
     # №117: карантин не может совпадать с папкой назначения
     if [ -n "$MOVE_EXTRA" ] && [ "$MOVE_EXTRA" == "$DEST" ]; then
@@ -686,14 +718,15 @@ if [ "$1" == "--batch" ] || [ "$1" == "--batch-auto" ] || [ "$1" == "--auto" ]; 
                 continue
             fi
 
-            run_download "$cname" "$link" "$dest" "$total" || true
-            BATCH_ARRAY[$i]="# $line"
+            if run_download "$cname" "$link" "$dest" "$total"; then
+                BATCH_ARRAY[$i]="# $line"
+            else
+                # Сессия не завершилась успешно: строка остаётся активной и повторится в следующем пакете
+                echo -e "${RED}[ОШИБКА]${NC} batch: сессия '$cname' не завершена (код $?). Строка оставлена в $SOURCES_TXT."
+            fi
         done
         # К-19: атомарная перезапись
-        local tmp_sources
-        tmp_sources=$(mktemp)
-        for l in "${BATCH_ARRAY[@]}"; do echo "$l" >> "$tmp_sources"; done
-        mv "$tmp_sources" "$SOURCES_TXT"
+        for l in "${BATCH_ARRAY[@]}"; do echo "$l"; done | swap_file "$SOURCES_TXT"
         bash_log "${GREEN}" "Пакетная выгрузка завершена."
     }
 
@@ -761,7 +794,7 @@ CNAME=$(echo "${1:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 DOWNLOAD_LINK=$(echo "${2:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 DEST_FOLDER=$(echo "${3:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 DEST_FOLDER=$(norm_path "$DEST_FOLDER")  # №117
-shift 3
+shift 3 2>/dev/null || shift "$#"
 
 [ -z "$CNAME" ] && { echo "Нет имени"; exit 1; }
 [ -z "$DOWNLOAD_LINK" ] && { echo "Нет ссылки"; exit 1; }
@@ -780,14 +813,6 @@ if [ "$DOWNLOAD_LINK" == "direct_links" ]; then
     exit 0
 fi
 
-MANUAL_OPTS=""
-[ "$VERBOSE_FLAG" == "1" ] && MANUAL_OPTS+=" -v"
-[ "$REFRESH_CACHE" == "1" ] && MANUAL_OPTS+=" --refresh-cache"
-[ "$USE_VPN" == "1" ] && MANUAL_OPTS+=" --vpn"
-[ "$SSL_OFF" == "1" ] && MANUAL_OPTS+=" --ssl-off"
-[ "$NOTIFY_TG" == "1" ] && MANUAL_OPTS+=" --notify-tg"
-[ -n "$MOVE_EXTRA" ] && MANUAL_OPTS+=" --move-extra=$MOVE_EXTRA"
-[ -n "$MD5_TARGET" ] && MANUAL_OPTS+=" --md5=$MD5_TARGET"
 upsert_source "$CNAME" "$DOWNLOAD_LINK" "$DEST_FOLDER" "$TOTAL_FILES" ""
 
 run_download "$CNAME" "$DOWNLOAD_LINK" "$DEST_FOLDER" "$TOTAL_FILES"

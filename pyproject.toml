@@ -12,6 +12,8 @@ max-complexity = 9
 
 [tool.ruff.lint.per-file-ignores]
 "yadpylesos.py" = ["E501"]
+# утилита разбора отчёта gitleaks (шаг 11), не код приложения: main() монолитный, CC 26
+"check.py" = ["C901"]
 
 [tool.mypy]
 python_version = "3.12"

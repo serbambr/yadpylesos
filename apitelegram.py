@@ -2,15 +2,17 @@ import asyncio
 import glob
 import json
 import os
+import shutil
 import time
+import traceback
 
 from pyrogram import Client
 
-from yadpylesos import BaseCloudProvider, logger
+from yadpylesos import AUTH_DIR, CONFIG, BaseCloudProvider, logger
 
-API_FILE = '/auth/tg_api.json'
+API_FILE = os.path.join(AUTH_DIR, 'tg_api.json')
 SESSION_NAME = 'tg_session'
-WORKDIR = '/auth'
+WORKDIR = AUTH_DIR
 
 
 class TelegramArchiveProvider(BaseCloudProvider):
@@ -37,11 +39,27 @@ class TelegramArchiveProvider(BaseCloudProvider):
         'application/epub+zip': '.epub',
     }
 
+    # Единственное место пути сессии: отсюда его берут auth_logout, process_archive и режим
+    # авторизации в telemetry.py (_auth_mode) — раньше там был свой литерал '/auth/tg_session.session'
+    SESSION_FILE = os.path.join(WORKDIR, f'{SESSION_NAME}.session')
+
     def __init__(self, app):
         super().__init__(app)
         self.api_id, self.api_hash = self._load_api_creds()
         # Контракт ядра: save_global_state читает current_api_pause у любого провайдера
         self.current_api_pause = 1.0
+        # Счётчики сессии для телеметрии: «запрос» — обработанное сообщение канала (выдача истории
+        # и скачивание медиа), «бан» — FloodWait (аналог 429), tg_api_time — время обработки
+        # сообщений без паузы между ними
+        self.tg_requests = 0
+        self.tg_bans = 0
+        self.tg_api_time = 0.0
+
+    @property
+    def tg_avg_ms(self):
+        """Среднее время обработки сообщения, мс. Считается на момент записи строки сессии —
+        верно и для сессии, оборванной сигналом или сбоем."""
+        return int(self.tg_api_time / self.tg_requests * 1000) if self.tg_requests else 0
 
     @staticmethod
     def _load_api_creds():
@@ -95,6 +113,8 @@ class TelegramArchiveProvider(BaseCloudProvider):
         except Exception as e:  # noqa: BLE001
             self._cleanup_failed_session()
             logger.error(f"[КРИТИЧНО] Вход не выполнен: {e}. Файлы сессии очищены — повторите --tg-login.")
+            # §9: стек сбоя — следующей строкой в журнал и консоль (SecretFilter маскирует секреты в тексте)
+            logger.error(traceback.format_exc().rstrip())
             return False
 
     async def _managed_code_dialog(self, client, phone, code_hash, pwd_exc):
@@ -158,7 +178,7 @@ class TelegramArchiveProvider(BaseCloudProvider):
 
     def auth_logout(self):
         """Logout: probe → серверный отзыв → удаление файла. Файл живёт, пока отзыв не подтверждён."""
-        session_path = os.path.join(WORKDIR, f'{SESSION_NAME}.session')
+        session_path = self.SESSION_FILE
         if not os.path.exists(session_path):
             logger.info("[ИНФО] Session-файл отсутствует — серверного отзыва не требуется.")
             return True
@@ -245,7 +265,7 @@ class TelegramArchiveProvider(BaseCloudProvider):
 
     def process_archive(self, channel, dest):
         """Синхронная точка входа: сессия → туннель → конвейер (формат лога ядра)"""
-        session_path = os.path.join(WORKDIR, f'{SESSION_NAME}.session')
+        session_path = self.SESSION_FILE
         if not os.path.exists(session_path):
             logger.error("[КРИТИЧНО] Session-файл не найден. Сначала выполните: ./yadpylesos --tg-login (с --vpn)")
             return False
@@ -263,6 +283,8 @@ class TelegramArchiveProvider(BaseCloudProvider):
             return asyncio.run(self._connect_and_download(client, channel, dest))
         except Exception as e:  # noqa: BLE001
             logger.error(f"[КРИТИЧНО] Telegram-архивирование: {e}")
+            # §9: стек сбоя — следующей строкой в журнал и консоль (SecretFilter маскирует секреты в тексте)
+            logger.error(traceback.format_exc().rstrip())
             return False
 
     async def _connect_and_download(self, client, channel, dest):
@@ -286,7 +308,7 @@ class TelegramArchiveProvider(BaseCloudProvider):
         top_id = None
         t_start = time.time()
 
-        async for msg in client.get_chat_history(channel, limit=0):
+        async for msg in client.get_chat_history(channel, limit=CONFIG["TG_HISTORY_LIMIT"]):
             if self.app.stop_event.is_set():
                 logger.warning("[ВНИМАНИЕ] Остановка по сигналу.")
                 break
@@ -294,15 +316,23 @@ class TelegramArchiveProvider(BaseCloudProvider):
             self.app.check_status()
             if top_id is None:
                 top_id = msg.id
+            # Пауза нужна только после обращения к сети за медиа: разбор текста и пропуск уже скачанного
+            # сеть не трогают. «Запрос» телеметрии — обработанное сообщение; пауза в него не входит
+            needs_media = bool(msg.media) and not self._is_downloaded(dest, msg.id)
+            t0 = time.time()
             bytes_done += await self._process_tg_message(client, channel, dest, text_dir, msg, counters)
+            self.tg_requests += 1
+            self.tg_api_time += time.time() - t0
             processed += 1
-            await asyncio.sleep(2)
+            if needs_media:
+                await asyncio.sleep(CONFIG["TG_MSG_PAUSE_SEC"])
 
         elapsed = int(time.time() - t_start)
         logger.info("=== ИТОГИ АРХИВА ===")
         logger.info(f"Обработано сообщений: {processed}")
         logger.info(f"Медиа: {counters['media']} | Текстов: {counters['text']} | "
-                    f"Пропущено: {counters['skip']} | Сервисных: {counters['service']} | Ошибок: {counters['error']}")
+                    f"Пропущено: {counters['skip']} | Сервисных: {counters['service']} | Ошибок: {counters['error']}"
+                    f" | FloodWait: {self.tg_bans}")
         logger.info(f"Размер скачанного: {self.app.human_readable_size(bytes_done)}")
         logger.info(f"Время: {elapsed // 60}м {elapsed % 60}с")
         with self.app.stats_lock:
@@ -340,9 +370,13 @@ class TelegramArchiveProvider(BaseCloudProvider):
             target = self._media_filename(msg, dest)
             fname = await client.download_media(msg, file_name=target)
             if fname:
+                # Имя на диске — всегда target: только по нему дедуп найдёт файл в следующий прогон.
+                # Клиент вернул другое имя — переносим
+                if os.path.abspath(str(fname)) != os.path.abspath(target):
+                    shutil.move(str(fname), target)
                 counters['media'] += 1
-                gained = os.path.getsize(fname)
-                logger.info(f"[УСПЕХ] 📎 {msg.id}: {os.path.basename(str(fname))} "
+                gained = os.path.getsize(target)
+                logger.info(f"[УСПЕХ] 📎 {msg.id}: {os.path.basename(target)} "
                             f"({self.app.human_readable_size(gained)})")
                 return gained
             counters['skip'] += 1
@@ -360,7 +394,12 @@ class TelegramArchiveProvider(BaseCloudProvider):
                 logger.warning(f"[ВНИМАНИЕ] Медиа {msg.id}: ФС-отказ — {type(e).__name__}: {e}")
             counters['error'] += 1
         except Exception as e:  # noqa: BLE001
+            from pyrogram.errors import FloodWait
+            if isinstance(e, FloodWait):
+                self.tg_bans += 1  # аналог 429: уходит в графу «Банов» строки Telegram в телеметрии
             logger.warning(f"[ВНИМАНИЕ] Медиа {msg.id}: {e}")
+            # §9: стек сбоя — следующей строкой в журнал и консоль (SecretFilter маскирует секреты в тексте)
+            logger.error(traceback.format_exc().rstrip())
             counters['error'] += 1
         return 0
 
@@ -380,7 +419,7 @@ class TelegramArchiveProvider(BaseCloudProvider):
 
     @staticmethod
     def _is_downloaded(dest, msg_id):
-        """Дедуп «в лоб»: файл с префиксом msg.id существует на диске"""
-        pattern = os.path.join(dest, f"{msg_id}_*")
-        legacy = os.path.join(dest, f"{msg_id}.*")
-        return bool(glob.glob(pattern) or glob.glob(legacy))
+        """Дедуп «в лоб»: файл с префиксом msg.id существует на диске — целиком.
+        Обрывок <имя>.temp (клиент пишет в него и переименовывает в конце) скачанным не считается"""
+        names = glob.glob(os.path.join(dest, f"{msg_id}_*")) + glob.glob(os.path.join(dest, f"{msg_id}.*"))
+        return any(not name.endswith(".temp") for name in names)
