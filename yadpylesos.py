@@ -123,7 +123,7 @@ CONFIG = {
     "MAX_RETRIES": _int_env('MAX_RETRIES', 5), "DOWNLOAD_ATTEMPTS": _int_env('DOWNLOAD_ATTEMPTS', 2), "MAX_BAN_WAIT": _int_env('MAX_BAN_WAIT', 300), "INITIAL_BAN_WAIT": _int_env('INITIAL_BAN_WAIT', 30),
     "MAX_LOG_SIZE": _log_size_bytes,
     "MAX_LOG_FILES": _int_env('LOG_MAX_FILES', 5),
-    "PART_EXT": ".part", "QUEUE_LIMIT": _int_env('QUEUE_LIMIT', 10000),
+    "PART_EXT": ".part",
     "TRACE_INTERVAL": _int_env('TRACE_INTERVAL', 60),
     "VIDEO_DOWNLOAD_TIMEOUT": _int_env('VIDEO_DOWNLOAD_TIMEOUT', 300),
     "POT_START_TIMEOUT": _int_env('POT_START_TIMEOUT', 60),

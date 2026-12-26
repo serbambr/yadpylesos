@@ -507,6 +507,9 @@ class SourceManager:
             self._ask_dest(dest),
             input(f"Файлов [{total}]: ").strip() or total,
             input(f"Опции [{opts}]: ").strip() or opts], dirty=True)
+        if new.fields == ln.fields:
+            print("Изменений нет.")
+            return
         if not self._accept(new, 'Изменения отклонены — строка осталась прежней.'):
             return
         lines[num - 1] = new
